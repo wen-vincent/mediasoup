@@ -2,9 +2,12 @@ import { pickPort } from 'pick-port';
 import * as flatbuffers from 'flatbuffers';
 import * as mediasoup from '../';
 import { enhancedOnce } from '../enhancedEvents';
-import { WorkerEvents, WebRtcTransportEvents } from '../types';
+import type { WorkerEvents, WebRtcTransportEvents } from '../types';
+import type { WebRtcTransportImpl } from '../WebRtcTransport';
+import type { TransportTuple } from '../TransportTypes';
+import { serializeProtocol } from '../Transport';
+import { WorkerClosedError, NotFoundError } from '../errors';
 import * as utils from '../utils';
-import { serializeProtocol, TransportTuple } from '../Transport';
 import {
 	Notification,
 	Body as NotificationBody,
@@ -14,13 +17,13 @@ import * as FbsTransport from '../fbs/transport';
 import * as FbsWebRtcTransport from '../fbs/web-rtc-transport';
 
 type TestContext = {
-	mediaCodecs: mediasoup.types.RtpCodecCapability[];
+	mediaCodecs: mediasoup.types.RouterRtpCodecCapability[];
 	worker?: mediasoup.types.Worker;
 	router?: mediasoup.types.Router;
 };
 
 const ctx: TestContext = {
-	mediaCodecs: utils.deepFreeze<mediasoup.types.RtpCodecCapability[]>([
+	mediaCodecs: utils.deepFreeze<mediasoup.types.RouterRtpCodecCapability[]>([
 		{
 			kind: 'audio',
 			mimeType: 'audio/opus',
@@ -74,6 +77,9 @@ test('router.createWebRtcTransport() succeeds', async () => {
 				protocol: 'udp',
 				ip: '127.0.0.1',
 				announcedAddress: '9.9.9.1',
+				// |exposeInternalIp| will generate an extra ICE candidate with |ip|
+				// value.
+				exposeInternalIp: true,
 				portRange: { min: 2000, max: 3000 },
 			},
 			{
@@ -110,8 +116,11 @@ test('router.createWebRtcTransport() succeeds', async () => {
 		enableTcp: true,
 		preferUdp: true,
 		enableSctp: true,
-		numSctpStreams: { OS: 2048, MIS: 2048 },
-		maxSctpMessageSize: 1000000,
+		maxSendMessageSize: 1000001,
+		maxReceiveMessageSize: 1000002,
+		sctpSendBufferSize: 2000001,
+		sctpPerStreamSendQueueLimit: 2000002,
+		sctpMaxReceiverWindowBufferSize: 2000003,
 		appData: { foo: 'bar' },
 	});
 
@@ -123,6 +132,7 @@ test('router.createWebRtcTransport() succeeds', async () => {
 	expect(onObserverNewTransport).toHaveBeenCalledWith(webRtcTransport);
 	expect(typeof webRtcTransport.id).toBe('string');
 	expect(webRtcTransport.closed).toBe(false);
+	expect(webRtcTransport.type).toBe('webrtc');
 	expect(webRtcTransport.appData).toEqual({ foo: 'bar' });
 	expect(webRtcTransport.iceRole).toBe('controlled');
 	expect(typeof webRtcTransport.iceParameters).toBe('object');
@@ -131,44 +141,65 @@ test('router.createWebRtcTransport() succeeds', async () => {
 	expect(typeof webRtcTransport.iceParameters.password).toBe('string');
 	expect(webRtcTransport.sctpParameters).toMatchObject({
 		port: 5000,
-		OS: 2048,
-		MIS: 2048,
-		maxMessageSize: 1000000,
+		maxSendMessageSize: 1000001,
+		maxReceiveMessageSize: 1000002,
+		sendBufferSize: 2000001,
+		perStreamSendQueueLimit: 2000002,
+		maxReceiverWindowBufferSize: 2000003,
+		isDataChannel: true,
 	});
 	expect(Array.isArray(webRtcTransport.iceCandidates)).toBe(true);
-	expect(webRtcTransport.iceCandidates.length).toBe(6);
+	expect(webRtcTransport.iceCandidates.length).toBe(7);
 
 	const iceCandidates = webRtcTransport.iceCandidates;
 
-	expect(iceCandidates[0].ip).toBe('9.9.9.1');
-	expect(iceCandidates[0].protocol).toBe('udp');
-	expect(iceCandidates[0].type).toBe('host');
-	expect(iceCandidates[0].tcpType).toBeUndefined();
-	expect(iceCandidates[1].ip).toBe('9.9.9.1');
-	expect(iceCandidates[1].protocol).toBe('tcp');
-	expect(iceCandidates[1].type).toBe('host');
-	expect(iceCandidates[1].tcpType).toBe('passive');
-	expect(iceCandidates[2].ip).toBe('foo1.bar.org');
-	expect(iceCandidates[2].protocol).toBe('udp');
-	expect(iceCandidates[2].type).toBe('host');
-	expect(iceCandidates[2].tcpType).toBeUndefined();
-	expect(iceCandidates[3].ip).toBe('foo2.bar.org');
-	expect(iceCandidates[3].protocol).toBe('tcp');
-	expect(iceCandidates[3].type).toBe('host');
-	expect(iceCandidates[3].tcpType).toBe('passive');
-	expect(iceCandidates[4].ip).toBe('127.0.0.1');
-	expect(iceCandidates[4].protocol).toBe('udp');
-	expect(iceCandidates[4].type).toBe('host');
-	expect(iceCandidates[4].tcpType).toBeUndefined();
-	expect(iceCandidates[5].ip).toBe('127.0.0.1');
-	expect(iceCandidates[5].protocol).toBe('tcp');
-	expect(iceCandidates[5].type).toBe('host');
-	expect(iceCandidates[5].tcpType).toBe('passive');
-	expect(iceCandidates[0].priority).toBeGreaterThan(iceCandidates[1].priority);
-	expect(iceCandidates[1].priority).toBeGreaterThan(iceCandidates[2].priority);
-	expect(iceCandidates[2].priority).toBeGreaterThan(iceCandidates[3].priority);
-	expect(iceCandidates[3].priority).toBeGreaterThan(iceCandidates[4].priority);
-	expect(iceCandidates[4].priority).toBeGreaterThan(iceCandidates[5].priority);
+	expect(iceCandidates[0]!.ip).toBe('9.9.9.1');
+	expect(iceCandidates[0]!.protocol).toBe('udp');
+	expect(iceCandidates[0]!.type).toBe('host');
+	expect(iceCandidates[0]!.tcpType).toBeUndefined();
+	expect(iceCandidates[1]!.ip).toBe('127.0.0.1');
+	expect(iceCandidates[1]!.protocol).toBe('udp');
+	expect(iceCandidates[1]!.type).toBe('host');
+	expect(iceCandidates[1]!.tcpType).toBeUndefined();
+	expect(iceCandidates[2]!.ip).toBe('9.9.9.1');
+	expect(iceCandidates[2]!.protocol).toBe('tcp');
+	expect(iceCandidates[2]!.type).toBe('host');
+	expect(iceCandidates[2]!.tcpType).toBe('passive');
+	expect(iceCandidates[3]!.ip).toBe('foo1.bar.org');
+	expect(iceCandidates[3]!.protocol).toBe('udp');
+	expect(iceCandidates[3]!.type).toBe('host');
+	expect(iceCandidates[3]!.tcpType).toBeUndefined();
+	expect(iceCandidates[4]!.ip).toBe('foo2.bar.org');
+	expect(iceCandidates[4]!.protocol).toBe('tcp');
+	expect(iceCandidates[4]!.type).toBe('host');
+	expect(iceCandidates[4]!.tcpType).toBe('passive');
+	expect(iceCandidates[5]!.ip).toBe('127.0.0.1');
+	expect(iceCandidates[5]!.protocol).toBe('udp');
+	expect(iceCandidates[5]!.type).toBe('host');
+	expect(iceCandidates[5]!.tcpType).toBeUndefined();
+	expect(iceCandidates[6]!.ip).toBe('127.0.0.1');
+	expect(iceCandidates[6]!.protocol).toBe('tcp');
+	expect(iceCandidates[6]!.type).toBe('host');
+	expect(iceCandidates[6]!.tcpType).toBe('passive');
+
+	expect(iceCandidates[0]!.priority).toBeGreaterThan(
+		iceCandidates[1]!.priority
+	);
+	expect(iceCandidates[1]!.priority).toBeGreaterThan(
+		iceCandidates[2]!.priority
+	);
+	expect(iceCandidates[2]!.priority).toBeGreaterThan(
+		iceCandidates[3]!.priority
+	);
+	expect(iceCandidates[3]!.priority).toBeGreaterThan(
+		iceCandidates[4]!.priority
+	);
+	expect(iceCandidates[4]!.priority).toBeGreaterThan(
+		iceCandidates[5]!.priority
+	);
+	expect(iceCandidates[5]!.priority).toBeGreaterThan(
+		iceCandidates[6]!.priority
+	);
 
 	expect(webRtcTransport.iceState).toBe('new');
 	expect(webRtcTransport.iceSelectedTuple).toBeUndefined();
@@ -178,11 +209,11 @@ test('router.createWebRtcTransport() succeeds', async () => {
 	expect(webRtcTransport.dtlsState).toBe('new');
 	expect(webRtcTransport.dtlsRemoteCert).toBeUndefined();
 	expect(webRtcTransport.sctpState).toBe('new');
+	expect(webRtcTransport.sctpNegotiatedCapabilities).toBeUndefined();
 
 	const dump = await webRtcTransport.dump();
 
 	expect(dump.id).toBe(webRtcTransport.id);
-	expect(dump.direct).toBe(false);
 	expect(dump.producerIds).toEqual([]);
 	expect(dump.consumerIds).toEqual([]);
 	expect(dump.iceRole).toBe(webRtcTransport.iceRole);
@@ -194,6 +225,10 @@ test('router.createWebRtcTransport() succeeds', async () => {
 	expect(dump.dtlsState).toBe(webRtcTransport.dtlsState);
 	expect(dump.sctpParameters).toEqual(webRtcTransport.sctpParameters);
 	expect(dump.sctpState).toBe(webRtcTransport.sctpState);
+	expect(dump.sctpNegotiatedCapabilities).toEqual({
+		negotiatedMaxOutboundStreams: 0,
+		negotiatedMaxInboundStreams: 0,
+	});
 	expect(dump.recvRtpHeaderExtensions).toBeDefined();
 	expect(typeof dump.rtpListener).toBe('object');
 
@@ -216,15 +251,17 @@ test('router.createWebRtcTransport() with deprecated listenIps succeeds', async 
 
 	const iceCandidates = webRtcTransport.iceCandidates;
 
-	expect(iceCandidates[0].ip).toBe('127.0.0.1');
-	expect(iceCandidates[0].protocol).toBe('udp');
-	expect(iceCandidates[0].type).toBe('host');
-	expect(iceCandidates[0].tcpType).toBeUndefined();
-	expect(iceCandidates[1].ip).toBe('127.0.0.1');
-	expect(iceCandidates[1].protocol).toBe('tcp');
-	expect(iceCandidates[1].type).toBe('host');
-	expect(iceCandidates[1].tcpType).toBe('passive');
-	expect(iceCandidates[0].priority).toBeGreaterThan(iceCandidates[1].priority);
+	expect(iceCandidates[0]!.ip).toBe('127.0.0.1');
+	expect(iceCandidates[0]!.protocol).toBe('udp');
+	expect(iceCandidates[0]!.type).toBe('host');
+	expect(iceCandidates[0]!.tcpType).toBeUndefined();
+	expect(iceCandidates[1]!.ip).toBe('127.0.0.1');
+	expect(iceCandidates[1]!.protocol).toBe('tcp');
+	expect(iceCandidates[1]!.type).toBe('host');
+	expect(iceCandidates[1]!.tcpType).toBe('passive');
+	expect(iceCandidates[0]!.priority).toBeGreaterThan(
+		iceCandidates[1]!.priority
+	);
 }, 2000);
 
 test('router.createWebRtcTransport() with fixed port succeeds', async () => {
@@ -240,17 +277,20 @@ test('router.createWebRtcTransport() with fixed port succeeds', async () => {
 		],
 	});
 
-	expect(webRtcTransport.iceCandidates[0].port).toEqual(port);
+	expect(webRtcTransport.iceCandidates[0]!.port).toEqual(port);
 }, 2000);
 
 test('router.createWebRtcTransport() with portRange succeeds', async () => {
-	const portRange = { min: 11111, max: 11112 };
+	// NOTE: Out of the default RTC port range of the other Workers and of the
+	// range in which pickPort() looks for ports, since tests run in parallel and
+	// any of them could take a port of this range otherwise.
+	const portRange = { min: 8888, max: 8889 };
 
 	const webRtcTransport1 = await ctx.router!.createWebRtcTransport({
 		listenInfos: [{ protocol: 'udp', ip: '127.0.0.1', portRange }],
 	});
 
-	const iceCandidate1 = webRtcTransport1.iceCandidates[0];
+	const iceCandidate1 = webRtcTransport1.iceCandidates[0]!;
 
 	expect(iceCandidate1.ip).toBe('127.0.0.1');
 	expect(
@@ -262,7 +302,7 @@ test('router.createWebRtcTransport() with portRange succeeds', async () => {
 		listenInfos: [{ protocol: 'udp', ip: '127.0.0.1', portRange }],
 	});
 
-	const iceCandidate2 = webRtcTransport2.iceCandidates[0];
+	const iceCandidate2 = webRtcTransport2.iceCandidates[0]!;
 
 	expect(iceCandidate2.ip).toBe('127.0.0.1');
 	expect(
@@ -321,10 +361,31 @@ test('router.createWebRtcTransport() with wrong arguments rejects with TypeError
 
 	await expect(
 		ctx.router!.createWebRtcTransport({
-			listenIps: ['127.0.0.1'],
-			enableSctp: true,
+			listenInfos: [{ protocol: 'udp', ip: '127.0.0.1' }],
+			initialAvailableOutgoingBitrate: -1,
+		})
+	).rejects.toThrow(TypeError);
+
+	await expect(
+		ctx.router!.createWebRtcTransport({
+			listenInfos: [{ protocol: 'udp', ip: '127.0.0.1' }],
+			initialAvailableOutgoingBitrate: 1000000.5,
+		})
+	).rejects.toThrow(TypeError);
+
+	await expect(
+		ctx.router!.createWebRtcTransport({
+			listenInfos: [{ protocol: 'udp', ip: '127.0.0.1' }],
 			// @ts-expect-error --- Testing purposes.
-			numSctpStreams: 'foo',
+			initialAvailableOutgoingBitrate: '1000000',
+		})
+	).rejects.toThrow(TypeError);
+
+	await expect(
+		ctx.router!.createWebRtcTransport({
+			listenInfos: [{ protocol: 'udp', ip: '127.0.0.1' }],
+			// @ts-expect-error --- Testing purposes.
+			initialAvailableOutgoingBitrate: 1000000n,
 		})
 	).rejects.toThrow(TypeError);
 }, 2000);
@@ -355,29 +416,29 @@ test('webRtcTransport.getStats() succeeds', async () => {
 
 	expect(Array.isArray(stats)).toBe(true);
 	expect(stats.length).toBe(1);
-	expect(stats[0].type).toBe('webrtc-transport');
-	expect(stats[0].transportId).toBe(webRtcTransport.id);
-	expect(typeof stats[0].timestamp).toBe('number');
-	expect(stats[0].iceRole).toBe('controlled');
-	expect(stats[0].iceState).toBe('new');
-	expect(stats[0].dtlsState).toBe('new');
-	expect(stats[0].sctpState).toBeUndefined();
-	expect(stats[0].bytesReceived).toBe(0);
-	expect(stats[0].recvBitrate).toBe(0);
-	expect(stats[0].bytesSent).toBe(0);
-	expect(stats[0].sendBitrate).toBe(0);
-	expect(stats[0].rtpBytesReceived).toBe(0);
-	expect(stats[0].rtpRecvBitrate).toBe(0);
-	expect(stats[0].rtpBytesSent).toBe(0);
-	expect(stats[0].rtpSendBitrate).toBe(0);
-	expect(stats[0].rtxBytesReceived).toBe(0);
-	expect(stats[0].rtxRecvBitrate).toBe(0);
-	expect(stats[0].rtxBytesSent).toBe(0);
-	expect(stats[0].rtxSendBitrate).toBe(0);
-	expect(stats[0].probationBytesSent).toBe(0);
-	expect(stats[0].probationSendBitrate).toBe(0);
-	expect(stats[0].iceSelectedTuple).toBeUndefined();
-	expect(stats[0].maxIncomingBitrate).toBeUndefined();
+	expect(stats[0]!.type).toBe('webrtc-transport');
+	expect(stats[0]!.transportId).toBe(webRtcTransport.id);
+	expect(typeof stats[0]!.timestamp).toBe('number');
+	expect(stats[0]!.iceRole).toBe('controlled');
+	expect(stats[0]!.iceState).toBe('new');
+	expect(stats[0]!.dtlsState).toBe('new');
+	expect(stats[0]!.sctpState).toBeUndefined();
+	expect(stats[0]!.bytesReceived).toBe(0);
+	expect(stats[0]!.recvBitrate).toBe(0);
+	expect(stats[0]!.bytesSent).toBe(0);
+	expect(stats[0]!.sendBitrate).toBe(0);
+	expect(stats[0]!.rtpBytesReceived).toBe(0);
+	expect(stats[0]!.rtpRecvBitrate).toBe(0);
+	expect(stats[0]!.rtpBytesSent).toBe(0);
+	expect(stats[0]!.rtpSendBitrate).toBe(0);
+	expect(stats[0]!.rtxBytesReceived).toBe(0);
+	expect(stats[0]!.rtxRecvBitrate).toBe(0);
+	expect(stats[0]!.rtxBytesSent).toBe(0);
+	expect(stats[0]!.rtxSendBitrate).toBe(0);
+	expect(stats[0]!.probationBytesSent).toBe(0);
+	expect(stats[0]!.probationSendBitrate).toBe(0);
+	expect(stats[0]!.iceSelectedTuple).toBeUndefined();
+	expect(stats[0]!.maxIncomingBitrate).toBeUndefined();
 }, 2000);
 
 test('webRtcTransport.connect() succeeds', async () => {
@@ -540,46 +601,157 @@ test('webRtcTransport.setMinOutgoingBitrate() succeeds', async () => {
 	).resolves.toBeUndefined();
 }, 2000);
 
-test('webRtcTransport.setMaxOutgoingBitrate() fails if value is lower than current min limit', async () => {
+test('webRtcTransport.setMaxIncomingBitrate(), setMaxOutgoingBitrate() and setMinOutgoingBitrate() with wrong arguments reject with TypeError', async () => {
 	const webRtcTransport = await ctx.router!.createWebRtcTransport({
 		listenInfos: [
 			{ protocol: 'udp', ip: '127.0.0.1', portRange: { min: 2000, max: 3000 } },
 		],
 	});
 
-	await expect(
-		webRtcTransport.setMinOutgoingBitrate(3000000)
-	).resolves.toBeUndefined();
-
-	await expect(webRtcTransport.setMaxOutgoingBitrate(2000000)).rejects.toThrow(
-		Error
+	await expect(webRtcTransport.setMaxIncomingBitrate(-1)).rejects.toThrow(
+		TypeError
 	);
 
-	// Remove limit.
 	await expect(
-		webRtcTransport.setMinOutgoingBitrate(0)
-	).resolves.toBeUndefined();
+		webRtcTransport.setMaxIncomingBitrate(1000000.5)
+	).rejects.toThrow(TypeError);
+
+	await expect(
+		// @ts-expect-error --- Testing purposes.
+		webRtcTransport.setMaxIncomingBitrate('1000000')
+	).rejects.toThrow(TypeError);
+
+	await expect(
+		// @ts-expect-error --- Testing purposes.
+		webRtcTransport.setMaxIncomingBitrate(1000000n)
+	).rejects.toThrow(TypeError);
+
+	await expect(webRtcTransport.setMaxOutgoingBitrate(-1)).rejects.toThrow(
+		TypeError
+	);
+
+	await expect(
+		webRtcTransport.setMaxOutgoingBitrate(1000000.5)
+	).rejects.toThrow(TypeError);
+
+	await expect(
+		// @ts-expect-error --- Testing purposes.
+		webRtcTransport.setMaxOutgoingBitrate('1000000')
+	).rejects.toThrow(TypeError);
+
+	await expect(
+		// @ts-expect-error --- Testing purposes.
+		webRtcTransport.setMaxOutgoingBitrate(1000000n)
+	).rejects.toThrow(TypeError);
+
+	await expect(webRtcTransport.setMinOutgoingBitrate(-1)).rejects.toThrow(
+		TypeError
+	);
+
+	await expect(
+		webRtcTransport.setMinOutgoingBitrate(1000000.5)
+	).rejects.toThrow(TypeError);
+
+	await expect(
+		// @ts-expect-error --- Testing purposes.
+		webRtcTransport.setMinOutgoingBitrate('1000000')
+	).rejects.toThrow(TypeError);
+
+	await expect(
+		// @ts-expect-error --- Testing purposes.
+		webRtcTransport.setMinOutgoingBitrate(1000000n)
+	).rejects.toThrow(TypeError);
 }, 2000);
 
-test('webRtcTransport.setMinOutgoingBitrate() fails if value is higher than current max limit', async () => {
-	const webRtcTransport = await ctx.router!.createWebRtcTransport({
-		listenInfos: [
-			{ protocol: 'udp', ip: '127.0.0.1', portRange: { min: 2000, max: 3000 } },
+test('webRtcTransport with enableBwe false removes BWE stuff from RTP parameters', async () => {
+	const router = await ctx.worker!.createRouter({
+		mediaCodecs: [
+			{
+				kind: 'video',
+				mimeType: 'video/VP8',
+				clockRate: 90000,
+			},
 		],
 	});
 
-	await expect(
-		webRtcTransport.setMaxOutgoingBitrate(2000000)
-	).resolves.toBeUndefined();
+	const webRtcTransport = await router.createWebRtcTransport({
+		listenInfos: [
+			{ protocol: 'udp', ip: '127.0.0.1', portRange: { min: 2000, max: 3000 } },
+		],
+		enableBwe: false,
+	});
 
-	await expect(webRtcTransport.setMinOutgoingBitrate(3000000)).rejects.toThrow(
-		Error
+	const producer = await webRtcTransport.produce({
+		kind: 'video',
+		rtpParameters: {
+			mid: 'VIDEO',
+			codecs: [
+				{
+					mimeType: 'video/VP8',
+					payloadType: 112,
+					clockRate: 90000,
+					rtcpFeedback: [
+						{ type: 'nack', parameter: 'pli' },
+						{ type: 'goog-remb' },
+						{ type: 'transport-cc' },
+					],
+				},
+			],
+			headerExtensions: [
+				{
+					uri: 'http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time',
+					id: 4,
+				},
+				{
+					uri: 'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01',
+					id: 5,
+				},
+				{
+					uri: 'urn:3gpp:video-orientation',
+					id: 13,
+				},
+			],
+			encodings: [{ ssrc: 22222222 }],
+			rtcp: { cname: 'video-1' },
+		},
+	});
+
+	expect(producer.rtpParameters.headerExtensions).toEqual([
+		{
+			uri: 'urn:3gpp:video-orientation',
+			id: 13,
+			encrypt: false,
+			parameters: {},
+		},
+	]);
+	expect(producer.rtpParameters.codecs[0]!.rtcpFeedback).toEqual([
+		{ type: 'nack', parameter: 'pli' },
+	]);
+
+	// Consume with the full Router RTP capabilities, which do include the BWE
+	// header extensions and RTCP feedback.
+	const consumer = await webRtcTransport.consume({
+		producerId: producer.id,
+		rtpCapabilities: router.rtpCapabilities,
+	});
+
+	expect(
+		consumer.rtpParameters.headerExtensions!.map(ext => ext.uri)
+	).not.toContain('http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time');
+	expect(
+		consumer.rtpParameters.headerExtensions!.map(ext => ext.uri)
+	).not.toContain(
+		'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01'
 	);
 
-	// Remove limit.
-	await expect(
-		webRtcTransport.setMaxOutgoingBitrate(0)
-	).resolves.toBeUndefined();
+	for (const codec of consumer.rtpParameters.codecs) {
+		expect(codec.rtcpFeedback!.map(fb => fb.type)).not.toContain('goog-remb');
+		expect(codec.rtcpFeedback!.map(fb => fb.type)).not.toContain(
+			'transport-cc'
+		);
+	}
+
+	router.close();
 }, 2000);
 
 test('webRtcTransport.restartIce() succeeds', async () => {
@@ -620,7 +792,7 @@ test('transport.enableTraceEvent() succeed', async () => {
 		traceEventTypes: ['probation'],
 	});
 
-	await webRtcTransport.enableTraceEvent([]);
+	await webRtcTransport.enableTraceEvent();
 	await expect(webRtcTransport.dump()).resolves.toMatchObject({
 		traceEventTypes: [],
 	});
@@ -660,6 +832,36 @@ test('transport.enableTraceEvent() with wrong arguments rejects with TypeError',
 	).rejects.toThrow(TypeError);
 }, 2000);
 
+// Regression test. A message body serialization that threw in the middle used
+// to leave the Channel buffer builder in a nested state, making every
+// subsequent request and notification in the Worker fail forever.
+test('Channel recovers if a message serialization fails in the middle', async () => {
+	const webRtcTransport = await ctx.router!.createWebRtcTransport({
+		listenInfos: [
+			{ protocol: 'udp', ip: '127.0.0.1', portRange: { min: 2000, max: 3000 } },
+		],
+	});
+
+	// API not exposed in the interface.
+	const channel = (webRtcTransport as WebRtcTransportImpl).channelForTesting;
+
+	// Simulate a message body serialization that throws in the middle by starting
+	// an object and never ending it.
+	channel.bufferBuilder.startObject(1);
+
+	// A request without body must still succeed.
+	await expect(webRtcTransport.dump()).resolves.toBeDefined();
+
+	channel.bufferBuilder.startObject(1);
+
+	// A request with body must still succeed.
+	await expect(
+		webRtcTransport.setMaxIncomingBitrate(100000)
+	).resolves.toBeUndefined();
+
+	webRtcTransport.close();
+}, 2000);
+
 test('WebRtcTransport events succeed', async () => {
 	const webRtcTransport = await ctx.router!.createWebRtcTransport({
 		listenInfos: [
@@ -667,8 +869,8 @@ test('WebRtcTransport events succeed', async () => {
 		],
 	});
 
-	// Private API.
-	const channel = webRtcTransport.channelForTesting;
+	// API not exposed in the interface.
+	const channel = (webRtcTransport as WebRtcTransportImpl).channelForTesting;
 	const onIceStateChange = jest.fn();
 
 	webRtcTransport.on('icestatechange', onIceStateChange);
@@ -812,26 +1014,26 @@ test('WebRtcTransport methods reject if closed', async () => {
 	expect(webRtcTransport.dtlsState).toBe('closed');
 	expect(webRtcTransport.sctpState).toBeUndefined();
 
-	await expect(webRtcTransport.dump()).rejects.toThrow(Error);
+	await expect(webRtcTransport.dump()).rejects.toThrow(NotFoundError);
 
-	await expect(webRtcTransport.getStats()).rejects.toThrow(Error);
+	await expect(webRtcTransport.getStats()).rejects.toThrow(NotFoundError);
 
 	// @ts-expect-error --- Testing purposes.
-	await expect(webRtcTransport.connect({})).rejects.toThrow(Error);
+	await expect(webRtcTransport.connect({})).rejects.toThrow(TypeError);
 
 	await expect(webRtcTransport.setMaxIncomingBitrate(200000)).rejects.toThrow(
-		Error
+		NotFoundError
 	);
 
 	await expect(webRtcTransport.setMaxOutgoingBitrate(200000)).rejects.toThrow(
-		Error
+		NotFoundError
 	);
 
 	await expect(webRtcTransport.setMinOutgoingBitrate(100000)).rejects.toThrow(
-		Error
+		NotFoundError
 	);
 
-	await expect(webRtcTransport.restartIce()).rejects.toThrow(Error);
+	await expect(webRtcTransport.restartIce()).rejects.toThrow(NotFoundError);
 }, 2000);
 
 test('WebRtcTransport emits "routerclose" if Router is closed', async () => {
@@ -858,6 +1060,8 @@ test('WebRtcTransport emits "routerclose" if Router is closed', async () => {
 	expect(webRtcTransport.iceSelectedTuple).toBeUndefined();
 	expect(webRtcTransport.dtlsState).toBe('closed');
 	expect(webRtcTransport.sctpState).toBe('closed');
+
+	await expect(webRtcTransport.dump()).rejects.toThrow(NotFoundError);
 }, 2000);
 
 test('WebRtcTransport emits "routerclose" if Worker is closed', async () => {
@@ -885,4 +1089,6 @@ test('WebRtcTransport emits "routerclose" if Worker is closed', async () => {
 	expect(webRtcTransport.iceSelectedTuple).toBeUndefined();
 	expect(webRtcTransport.dtlsState).toBe('closed');
 	expect(webRtcTransport.sctpState).toBeUndefined();
+
+	await expect(webRtcTransport.dump()).rejects.toThrow(WorkerClosedError);
 }, 2000);

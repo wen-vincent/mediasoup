@@ -11,12 +11,20 @@ namespace RTC
 	/* Static. */
 
 	static constexpr size_t ReadBufferSize{ 65536 };
-	thread_local static uint8_t ReadBuffer[ReadBufferSize];
+	// NOTE: Buffer must be 4-byte aligned since RTP/RTCP/STUN packet parsing casts
+	// it to structs (e.g. RTP::Packet::FixedHeader) that require 4-byte alignment.
+	// Without this, accessing multi-byte fields would be undefined behavior on
+	// strict-alignment architectures.
+	alignas(4) static thread_local uint8_t ReadBuffer[ReadBufferSize];
 
 	/* Instance methods. */
 
-	TcpConnection::TcpConnection(Listener* listener, size_t bufferSize)
-	  : ::TcpConnectionHandle::TcpConnectionHandle(bufferSize), listener(listener)
+	TcpConnection::TcpConnection(
+	  Listener* listener, SharedInterface* shared, const std::string& announcedAddress, size_t bufferSize)
+	  : TcpConnectionHandle::TcpConnectionHandle(bufferSize),
+	    listener(listener),
+	    shared(shared),
+	    announcedAddress(announcedAddress)
 	{
 		MS_TRACE();
 	}
@@ -30,6 +38,11 @@ namespace RTC
 	{
 		MS_TRACE();
 
+		// NOTE: Take the arrival time before anything else is done with the read
+		// data, so that it doesn't include the cost of processing it. All the frames
+		// found within this read share it, since they all arrived in it.
+		const int64_t receivedAtUs = this->shared->GetTimeUs();
+
 		MS_DEBUG_DEV(
 		  "data received [local:%s :%" PRIu16 ", remote:%s :%" PRIu16 "]",
 		  GetLocalIp().c_str(),
@@ -37,21 +50,19 @@ namespace RTC
 		  GetPeerIp().c_str(),
 		  GetPeerPort());
 
-		/*
-		 * Framing RFC 4571
-		 *
-		 *     0                   1                   2                   3
-		 *     0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-		 *     ---------------------------------------------------------------
-		 *     |             LENGTH            |  STUN / DTLS / RTP / RTCP   |
-		 *     ---------------------------------------------------------------
-		 *
-		 * A 16-bit unsigned integer LENGTH field, coded in network byte order
-		 * (big-endian), begins the frame.  If LENGTH is non-zero, an RTP or
-		 * RTCP packet follows the LENGTH field.  The value coded in the LENGTH
-		 * field MUST equal the number of octets in the RTP or RTCP packet.
-		 * Zero is a valid value for LENGTH, and it codes the null packet.
-		 */
+		// Framing RFC 4571
+		//
+		//     0                   1                   2                   3
+		//     0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
+		//     ---------------------------------------------------------------
+		//     |             LENGTH            |  STUN / DTLS / RTP / RTCP   |
+		//     ---------------------------------------------------------------
+		//
+		// A 16-bit unsigned integer LENGTH field, coded in network byte order
+		// (big-endian), begins the frame.  If LENGTH is non-zero, an RTP or
+		// RTCP packet follows the LENGTH field.  The value coded in the LENGTH
+		// field MUST equal the number of octets in the RTP or RTCP packet.
+		// Zero is a valid value for LENGTH, and it codes the null packet.
 
 		// Be ready to parse more than a single frame in a single TCP chunk.
 		while (true)
@@ -65,17 +76,13 @@ namespace RTC
 			}
 
 			const size_t dataLen = this->bufferDataLen - this->frameStart;
-			size_t packetLen;
+			const size_t packetLen =
+			  dataLen >= 2 ? size_t{ Utils::Byte::Get2Bytes(this->buffer + this->frameStart, 0) } : 0;
 
-			if (dataLen >= 2)
-			{
-				packetLen = size_t{ Utils::Byte::Get2Bytes(this->buffer + this->frameStart, 0) };
-			}
-
-			// We have packetLen bytes.
+			// We have `packetLen` bytes.
 			if (dataLen >= 2 && dataLen >= 2 + packetLen)
 			{
-				const uint8_t* packet = this->buffer + this->frameStart + 2;
+				const uint8_t* const packet = this->buffer + this->frameStart + 2;
 
 				// Update received bytes and notify the listener.
 				if (packetLen != 0)
@@ -84,7 +91,8 @@ namespace RTC
 					// later.
 					std::memcpy(ReadBuffer, packet, packetLen);
 
-					this->listener->OnTcpConnectionPacketReceived(this, ReadBuffer, packetLen);
+					this->listener->OnTcpConnectionPacketReceived(
+					  this, ReadBuffer, packetLen, ReadBufferSize, receivedAtUs);
 				}
 
 				// If there is no more space available in the buffer and that is because
@@ -130,6 +138,7 @@ namespace RTC
 
 					std::memmove(
 					  this->buffer, this->buffer + this->frameStart, this->bufferSize - this->frameStart);
+
 					this->bufferDataLen = this->bufferSize - this->frameStart;
 					this->frameStart    = 0;
 				}
@@ -158,7 +167,7 @@ namespace RTC
 		}
 	}
 
-	void TcpConnection::Send(const uint8_t* data, size_t len, ::TcpConnectionHandle::onSendCallback* cb)
+	void TcpConnection::Send(const uint8_t* data, size_t len, onSendCallback cb)
 	{
 		MS_TRACE();
 
@@ -166,7 +175,8 @@ namespace RTC
 
 		uint8_t frameLen[2];
 
-		Utils::Byte::Set2Bytes(frameLen, 0, len);
-		::TcpConnectionHandle::Write(frameLen, 2, data, len, cb);
+		Utils::Byte::Set2Bytes(frameLen, 0, static_cast<uint16_t>(len));
+
+		TcpConnectionHandle::Write(frameLen, 2, data, len, std::move(cb));
 	}
 } // namespace RTC

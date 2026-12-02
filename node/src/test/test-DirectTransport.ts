@@ -1,6 +1,8 @@
 import * as mediasoup from '../';
 import { enhancedOnce } from '../enhancedEvents';
-import { WorkerEvents, DirectTransportEvents } from '../types';
+import type { DirectTransportEvents } from '../DirectTransportTypes';
+import type { WorkerEvents } from '../types';
+import { WorkerClosedError, NotFoundError } from '../errors';
 
 type TestContext = {
 	worker?: mediasoup.types.Worker;
@@ -28,7 +30,8 @@ test('router.createDirectTransport() succeeds', async () => {
 	ctx.router!.observer.once('newtransport', onObserverNewTransport);
 
 	const directTransport = await ctx.router!.createDirectTransport({
-		maxMessageSize: 1024,
+		maxSendMessageSize: 1024,
+		maxReceiveMessageSize: 1024,
 		appData: { foo: 'bar' },
 	});
 
@@ -39,13 +42,13 @@ test('router.createDirectTransport() succeeds', async () => {
 	expect(onObserverNewTransport).toHaveBeenCalledTimes(1);
 	expect(onObserverNewTransport).toHaveBeenCalledWith(directTransport);
 	expect(typeof directTransport.id).toBe('string');
+	expect(directTransport.type).toBe('direct');
 	expect(directTransport.closed).toBe(false);
 	expect(directTransport.appData).toEqual({ foo: 'bar' });
 
 	const dump = await directTransport.dump();
 
 	expect(dump.id).toBe(directTransport.id);
-	expect(dump.direct).toBe(true);
 	expect(dump.producerIds).toEqual([]);
 	expect(dump.consumerIds).toEqual([]);
 	expect(dump.dataProducerIds).toEqual([]);
@@ -57,17 +60,6 @@ test('router.createDirectTransport() succeeds', async () => {
 	expect(directTransport.closed).toBe(true);
 }, 2000);
 
-test('router.createDirectTransport() with wrong arguments rejects with TypeError', async () => {
-	await expect(
-		// @ts-expect-error --- Testing purposes.
-		ctx.router!.createDirectTransport({ maxMessageSize: 'foo' })
-	).rejects.toThrow(TypeError);
-
-	await expect(
-		ctx.router!.createDirectTransport({ maxMessageSize: -2000 })
-	).rejects.toThrow(TypeError);
-}, 2000);
-
 test('directTransport.getStats() succeeds', async () => {
 	const directTransport = await ctx.router!.createDirectTransport();
 
@@ -75,23 +67,23 @@ test('directTransport.getStats() succeeds', async () => {
 
 	expect(Array.isArray(stats)).toBe(true);
 	expect(stats.length).toBe(1);
-	expect(stats[0].type).toBe('direct-transport');
-	expect(stats[0].transportId).toBe(directTransport.id);
-	expect(typeof stats[0].timestamp).toBe('number');
-	expect(stats[0].bytesReceived).toBe(0);
-	expect(stats[0].recvBitrate).toBe(0);
-	expect(stats[0].bytesSent).toBe(0);
-	expect(stats[0].sendBitrate).toBe(0);
-	expect(stats[0].rtpBytesReceived).toBe(0);
-	expect(stats[0].rtpRecvBitrate).toBe(0);
-	expect(stats[0].rtpBytesSent).toBe(0);
-	expect(stats[0].rtpSendBitrate).toBe(0);
-	expect(stats[0].rtxBytesReceived).toBe(0);
-	expect(stats[0].rtxRecvBitrate).toBe(0);
-	expect(stats[0].rtxBytesSent).toBe(0);
-	expect(stats[0].rtxSendBitrate).toBe(0);
-	expect(stats[0].probationBytesSent).toBe(0);
-	expect(stats[0].probationSendBitrate).toBe(0);
+	expect(stats[0]!.type).toBe('direct-transport');
+	expect(stats[0]!.transportId).toBe(directTransport.id);
+	expect(typeof stats[0]!.timestamp).toBe('number');
+	expect(stats[0]!.bytesReceived).toBe(0);
+	expect(stats[0]!.recvBitrate).toBe(0);
+	expect(stats[0]!.bytesSent).toBe(0);
+	expect(stats[0]!.sendBitrate).toBe(0);
+	expect(stats[0]!.rtpBytesReceived).toBe(0);
+	expect(stats[0]!.rtpRecvBitrate).toBe(0);
+	expect(stats[0]!.rtpBytesSent).toBe(0);
+	expect(stats[0]!.rtpSendBitrate).toBe(0);
+	expect(stats[0]!.rtxBytesReceived).toBe(0);
+	expect(stats[0]!.rtxRecvBitrate).toBe(0);
+	expect(stats[0]!.rtxBytesSent).toBe(0);
+	expect(stats[0]!.rtxSendBitrate).toBe(0);
+	expect(stats[0]!.probationBytesSent).toBe(0);
+	expect(stats[0]!.probationSendBitrate).toBe(0);
 }, 2000);
 
 test('directTransport.connect() succeeds', async () => {
@@ -140,18 +132,20 @@ test('dataProducer.send() succeeds', async () => {
 			await dataConsumer.resume();
 		}
 
+		let messageSize: number;
+
 		// Send string (WebRTC DataChannel string).
 		if (id < numMessages / 2) {
 			message = String(id);
+			messageSize = Buffer.from(message).byteLength;
 		}
 		// Send string (WebRTC DataChannel binary).
 		else {
 			message = Buffer.from(String(id));
+			messageSize = message.byteLength;
 		}
 
 		dataProducer.send(message);
-
-		const messageSize = Buffer.from(message).byteLength;
 
 		sentMessageBytes += messageSize;
 
@@ -376,6 +370,125 @@ test('dataProducer.send() with subchannels succeeds', async () => {
 	}
 }, 5000);
 
+test('directTransport.produce() removes BWE stuff from RTP parameters', async () => {
+	const router = await ctx.worker!.createRouter({
+		mediaCodecs: [
+			{
+				kind: 'video',
+				mimeType: 'video/VP8',
+				clockRate: 90000,
+			},
+		],
+	});
+
+	const directTransport = await router.createDirectTransport();
+
+	const producer = await directTransport.produce({
+		kind: 'video',
+		rtpParameters: {
+			mid: 'VIDEO',
+			codecs: [
+				{
+					mimeType: 'video/VP8',
+					payloadType: 112,
+					clockRate: 90000,
+					rtcpFeedback: [
+						{ type: 'nack', parameter: 'pli' },
+						{ type: 'goog-remb' },
+						{ type: 'transport-cc' },
+					],
+				},
+			],
+			headerExtensions: [
+				{
+					uri: 'http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time',
+					id: 4,
+				},
+				{
+					uri: 'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01',
+					id: 5,
+				},
+				{
+					uri: 'urn:3gpp:video-orientation',
+					id: 13,
+				},
+			],
+			encodings: [{ ssrc: 22222222 }],
+			rtcp: { cname: 'video-1' },
+		},
+	});
+
+	expect(producer.rtpParameters.headerExtensions).toEqual([
+		{
+			uri: 'urn:3gpp:video-orientation',
+			id: 13,
+			encrypt: false,
+			parameters: {},
+		},
+	]);
+	expect(producer.rtpParameters.codecs[0]!.rtcpFeedback).toEqual([
+		{ type: 'nack', parameter: 'pli' },
+	]);
+
+	router.close();
+}, 2000);
+
+test('directTransport.consume() removes BWE stuff from RTP parameters', async () => {
+	const router = await ctx.worker!.createRouter({
+		mediaCodecs: [
+			{
+				kind: 'video',
+				mimeType: 'video/VP8',
+				clockRate: 90000,
+			},
+		],
+	});
+
+	const directTransport = await router.createDirectTransport();
+
+	const producer = await directTransport.produce({
+		kind: 'video',
+		rtpParameters: {
+			mid: 'VIDEO',
+			codecs: [
+				{
+					mimeType: 'video/VP8',
+					payloadType: 112,
+					clockRate: 90000,
+					rtcpFeedback: [{ type: 'nack', parameter: 'pli' }],
+				},
+			],
+			encodings: [{ ssrc: 22222222 }],
+			rtcp: { cname: 'video-1' },
+		},
+	});
+
+	// Consume with the full Router RTP capabilities, which do include the BWE
+	// header extensions and RTCP feedback.
+	const consumer = await directTransport.consume({
+		producerId: producer.id,
+		rtpCapabilities: router.rtpCapabilities,
+	});
+
+	expect(
+		consumer.rtpParameters.headerExtensions!.map(ext => ext.uri)
+	).not.toContain('http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time');
+	expect(
+		consumer.rtpParameters.headerExtensions!.map(ext => ext.uri)
+	).not.toContain(
+		'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01'
+	);
+
+	for (const codec of consumer.rtpParameters.codecs) {
+		expect(codec.rtcpFeedback!.map(fb => fb.type)).not.toContain('goog-remb');
+		expect(codec.rtcpFeedback!.map(fb => fb.type)).not.toContain(
+			'transport-cc'
+		);
+	}
+
+	router.close();
+}, 2000);
+
 test('DirectTransport methods reject if closed', async () => {
 	const directTransport = await ctx.router!.createDirectTransport();
 	const onObserverClose = jest.fn();
@@ -386,9 +499,9 @@ test('DirectTransport methods reject if closed', async () => {
 	expect(onObserverClose).toHaveBeenCalledTimes(1);
 	expect(directTransport.closed).toBe(true);
 
-	await expect(directTransport.dump()).rejects.toThrow(Error);
+	await expect(directTransport.dump()).rejects.toThrow(NotFoundError);
 
-	await expect(directTransport.getStats()).rejects.toThrow(Error);
+	await expect(directTransport.getStats()).rejects.toThrow(NotFoundError);
 }, 2000);
 
 test('DirectTransport emits "routerclose" if Router is closed', async () => {
@@ -407,6 +520,8 @@ test('DirectTransport emits "routerclose" if Router is closed', async () => {
 
 	expect(onObserverClose).toHaveBeenCalledTimes(1);
 	expect(directTransport.closed).toBe(true);
+
+	await expect(directTransport.getStats()).rejects.toThrow(NotFoundError);
 }, 2000);
 
 test('DirectTransport emits "routerclose" if Worker is closed', async () => {
@@ -425,4 +540,6 @@ test('DirectTransport emits "routerclose" if Worker is closed', async () => {
 
 	expect(onObserverClose).toHaveBeenCalledTimes(1);
 	expect(directTransport.closed).toBe(true);
+
+	await expect(directTransport.getStats()).rejects.toThrow(WorkerClosedError);
 }, 2000);

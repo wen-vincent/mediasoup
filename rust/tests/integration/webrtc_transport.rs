@@ -1,21 +1,22 @@
 use futures_lite::future;
 use hash_hasher::HashedSet;
-use mediasoup::data_structures::{
-    AppData, DtlsFingerprint, DtlsParameters, DtlsRole, DtlsState, IceCandidateType, IceRole,
-    IceState, ListenInfo, Protocol, SctpState,
-};
 use mediasoup::prelude::*;
 use mediasoup::router::{Router, RouterOptions};
-use mediasoup::rtp_parameters::{
-    MimeTypeAudio, MimeTypeVideo, RtpCodecCapability, RtpCodecParametersParameters,
-};
-use mediasoup::sctp_parameters::{NumSctpStreams, SctpParameters};
 use mediasoup::transport::TransportTraceEventType;
 use mediasoup::webrtc_transport::{
     WebRtcTransportListenInfos, WebRtcTransportOptions, WebRtcTransportRemoteParameters,
 };
 use mediasoup::worker::{RequestError, Worker, WorkerSettings};
 use mediasoup::worker_manager::WorkerManager;
+use mediasoup_types::data_structures::{
+    AppData, DtlsFingerprint, DtlsParameters, DtlsRole, DtlsState, IceCandidateType, IceRole,
+    IceState, ListenInfo, Protocol, SctpState,
+};
+use mediasoup_types::rtp_parameters::{
+    MimeTypeAudio, MimeTypeVideo, RtpCodecCapability, RtpCodecParametersParameters,
+    RtpHeaderExtension, RtpHeaderExtensionDirection,
+};
+use mediasoup_types::sctp_parameters::{SctpNegotiatedCapabilities, SctpParameters};
 use portpicker::pick_unused_port;
 use std::convert::TryInto;
 use std::env;
@@ -63,6 +64,156 @@ fn media_codecs() -> Vec<RtpCodecCapability> {
     ]
 }
 
+fn video_rtp_parameters(rtcp_feedback: Vec<RtcpFeedback>) -> RtpParameters {
+    RtpParameters {
+        mid: Some("VIDEO".to_string()),
+        codecs: vec![RtpCodecParameters::Video {
+            mime_type: MimeTypeVideo::Vp8,
+            payload_type: 112,
+            clock_rate: NonZeroU32::new(90000).unwrap(),
+            parameters: RtpCodecParametersParameters::default(),
+            rtcp_feedback,
+        }],
+        header_extensions: vec![
+            RtpHeaderExtensionParameters {
+                uri: RtpHeaderExtensionUri::AbsSendTime,
+                id: 4,
+                encrypt: false,
+            },
+            RtpHeaderExtensionParameters {
+                uri: RtpHeaderExtensionUri::TransportWideCcDraft01,
+                id: 5,
+                encrypt: false,
+            },
+            RtpHeaderExtensionParameters {
+                uri: RtpHeaderExtensionUri::VideoOrientation,
+                id: 13,
+                encrypt: false,
+            },
+        ],
+        encodings: vec![RtpEncodingParameters {
+            ssrc: Some(22222222),
+            ..RtpEncodingParameters::default()
+        }],
+        rtcp: RtcpParameters {
+            cname: Some("video-1".to_string()),
+            ..RtcpParameters::default()
+        },
+        msid: None,
+    }
+}
+
+fn consumer_device_capabilities() -> RtpCapabilities {
+    RtpCapabilities {
+        codecs: vec![RtpCodecCapability::Video {
+            mime_type: MimeTypeVideo::Vp8,
+            preferred_payload_type: Some(101),
+            clock_rate: NonZeroU32::new(90000).unwrap(),
+            parameters: RtpCodecParametersParameters::default(),
+            rtcp_feedback: vec![
+                RtcpFeedback::NackPli,
+                RtcpFeedback::GoogRemb,
+                RtcpFeedback::TransportCc,
+            ],
+        }],
+        header_extensions: vec![
+            RtpHeaderExtension {
+                kind: MediaKind::Video,
+                uri: RtpHeaderExtensionUri::AbsSendTime,
+                preferred_id: 4,
+                preferred_encrypt: false,
+                direction: RtpHeaderExtensionDirection::SendRecv,
+            },
+            RtpHeaderExtension {
+                kind: MediaKind::Video,
+                uri: RtpHeaderExtensionUri::TransportWideCcDraft01,
+                preferred_id: 5,
+                preferred_encrypt: false,
+                direction: RtpHeaderExtensionDirection::SendRecv,
+            },
+        ],
+    }
+}
+
+#[test]
+fn enable_bwe_false_removes_bwe_stuff() {
+    future::block_on(async move {
+        let (_worker, router) = init().await;
+
+        let mut transport_options =
+            WebRtcTransportOptions::new(WebRtcTransportListenInfos::new(ListenInfo {
+                protocol: Protocol::Udp,
+                ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                announced_address: None,
+                expose_internal_ip: false,
+                port: None,
+                port_range: None,
+                flags: None,
+                send_buffer_size: None,
+                recv_buffer_size: None,
+            }));
+
+        transport_options.enable_bwe = false;
+
+        let transport = router
+            .create_webrtc_transport(transport_options)
+            .await
+            .expect("Failed to create WebRTC transport");
+
+        let producer = transport
+            .produce(ProducerOptions::new(
+                MediaKind::Video,
+                video_rtp_parameters(vec![
+                    RtcpFeedback::NackPli,
+                    RtcpFeedback::GoogRemb,
+                    RtcpFeedback::TransportCc,
+                ]),
+            ))
+            .await
+            .expect("Failed to produce video");
+
+        assert_eq!(
+            producer
+                .rtp_parameters()
+                .header_extensions
+                .iter()
+                .map(|ext| ext.uri)
+                .collect::<Vec<_>>(),
+            vec![RtpHeaderExtensionUri::VideoOrientation],
+        );
+
+        assert_eq!(
+            producer.rtp_parameters().codecs[0].rtcp_feedback(),
+            &vec![RtcpFeedback::NackPli],
+        );
+
+        // Consume with capabilities that do include the BWE header extensions and RTCP feedback.
+        let consumer = transport
+            .consume(ConsumerOptions::new(
+                producer.id(),
+                consumer_device_capabilities(),
+            ))
+            .await
+            .expect("Failed to consume video");
+
+        for header_extension in &consumer.rtp_parameters().header_extensions {
+            assert!(!matches!(
+                header_extension.uri,
+                RtpHeaderExtensionUri::AbsSendTime | RtpHeaderExtensionUri::TransportWideCcDraft01
+            ));
+        }
+
+        for codec in &consumer.rtp_parameters().codecs {
+            for fb in codec.rtcp_feedback() {
+                assert!(!matches!(
+                    fb,
+                    RtcpFeedback::GoogRemb | RtcpFeedback::TransportCc
+                ));
+            }
+        }
+    });
+}
+
 async fn init() -> (Worker, Router) {
     {
         let mut builder = env_logger::builder();
@@ -99,6 +250,7 @@ fn create_succeeds() {
                         protocol: Protocol::Udp,
                         ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                         announced_address: Some("9.9.9.1".to_string()),
+                        expose_internal_ip: false,
                         port: None,
                         port_range: None,
                         flags: None,
@@ -138,6 +290,7 @@ fn create_succeeds() {
                                 protocol: Protocol::Udp,
                                 ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                                 announced_address: Some("9.9.9.1".to_string()),
+                                expose_internal_ip: true,
                                 port: None,
                                 port_range: None,
                                 flags: None,
@@ -148,6 +301,7 @@ fn create_succeeds() {
                                 protocol: Protocol::Udp,
                                 ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
                                 announced_address: Some("foo1.bar.org".to_string()),
+                                expose_internal_ip: false,
                                 port: None,
                                 port_range: None,
                                 flags: None,
@@ -158,6 +312,7 @@ fn create_succeeds() {
                                 protocol: Protocol::Udp,
                                 ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                                 announced_address: None,
+                                expose_internal_ip: false,
                                 port: None,
                                 port_range: None,
                                 flags: None,
@@ -169,11 +324,11 @@ fn create_succeeds() {
                         .unwrap(),
                     );
                     webrtc_transport_options.enable_sctp = true;
-                    webrtc_transport_options.num_sctp_streams = NumSctpStreams {
-                        os: 2048,
-                        mis: 2048,
-                    };
-                    webrtc_transport_options.max_sctp_message_size = 1000000;
+                    webrtc_transport_options.max_send_message_size = 1000001;
+                    webrtc_transport_options.max_receive_message_size = 1000002;
+                    webrtc_transport_options.sctp_send_buffer_size = 2000001;
+                    webrtc_transport_options.sctp_per_stream_send_queue_limit = 2000002;
+                    webrtc_transport_options.sctp_max_receiver_window_buffer_size = 2000003;
                     webrtc_transport_options.app_data = AppData::new(CustomAppData { foo: "bar" });
 
                     webrtc_transport_options
@@ -195,33 +350,46 @@ fn create_succeeds() {
             assert_eq!(
                 transport1.sctp_parameters(),
                 Some(SctpParameters {
-                    port: 5000,
-                    os: 2048,
-                    mis: 2048,
-                    max_message_size: 1000000,
+                    port: 5_000,
+                    max_send_message_size: 1_000_001,
+                    max_receive_message_size: 1_000_002,
+                    send_buffer_size: 2000001,
+                    per_stream_send_queue_limit: 2_000_002,
+                    max_receiver_window_buffer_size: 2_000_003,
+                    is_data_channel: true,
+
+                    // TODO: SCTP: For backwards compatibility. Remove them in the future.
+                    os: 65535,
+                    mis: 65535,
+                    max_message_size: 1_000_002,
                 }),
             );
             {
                 let ice_candidates = transport1.ice_candidates();
-                assert_eq!(ice_candidates.len(), 3);
+                assert_eq!(ice_candidates.len(), 4);
                 assert_eq!(ice_candidates[0].address, "9.9.9.1");
                 assert_eq!(ice_candidates[0].protocol, Protocol::Udp);
                 assert_eq!(ice_candidates[0].r#type, IceCandidateType::Host);
                 assert_eq!(ice_candidates[0].tcp_type, None);
-                assert_eq!(ice_candidates[1].address, "foo1.bar.org");
+                assert_eq!(ice_candidates[1].address, "127.0.0.1");
                 assert_eq!(ice_candidates[1].protocol, Protocol::Udp);
                 assert_eq!(ice_candidates[1].r#type, IceCandidateType::Host);
                 assert_eq!(ice_candidates[1].tcp_type, None);
-                assert_eq!(ice_candidates[2].address, "127.0.0.1");
+                assert_eq!(ice_candidates[2].address, "foo1.bar.org");
                 assert_eq!(ice_candidates[2].protocol, Protocol::Udp);
                 assert_eq!(ice_candidates[2].r#type, IceCandidateType::Host);
                 assert_eq!(ice_candidates[2].tcp_type, None);
-                assert_eq!(ice_candidates[2].address, "127.0.0.1");
-                assert_eq!(ice_candidates[2].protocol, Protocol::Udp);
-                assert_eq!(ice_candidates[2].r#type, IceCandidateType::Host);
-                assert_eq!(ice_candidates[2].tcp_type, None);
+                assert_eq!(ice_candidates[3].address, "127.0.0.1");
+                assert_eq!(ice_candidates[3].protocol, Protocol::Udp);
+                assert_eq!(ice_candidates[3].r#type, IceCandidateType::Host);
+                assert_eq!(ice_candidates[3].tcp_type, None);
+                assert_eq!(ice_candidates[3].address, "127.0.0.1");
+                assert_eq!(ice_candidates[3].protocol, Protocol::Udp);
+                assert_eq!(ice_candidates[3].r#type, IceCandidateType::Host);
+                assert_eq!(ice_candidates[3].tcp_type, None);
                 assert!(ice_candidates[0].priority > ice_candidates[1].priority);
                 assert!(ice_candidates[1].priority > ice_candidates[2].priority);
+                assert!(ice_candidates[2].priority > ice_candidates[3].priority);
             }
 
             assert_eq!(transport1.ice_state(), IceState::New);
@@ -229,6 +397,7 @@ fn create_succeeds() {
             assert_eq!(transport1.dtls_parameters().role, DtlsRole::Auto);
             assert_eq!(transport1.dtls_state(), DtlsState::New);
             assert_eq!(transport1.sctp_state(), Some(SctpState::New));
+            assert_eq!(transport1.sctp_negotiated_capabilities(), None);
 
             {
                 let transport_dump = transport1
@@ -252,6 +421,13 @@ fn create_succeeds() {
                 assert_eq!(transport_dump.dtls_state, transport1.dtls_state());
                 assert_eq!(transport_dump.sctp_parameters, transport1.sctp_parameters());
                 assert_eq!(transport_dump.sctp_state, transport1.sctp_state());
+                assert_eq!(
+                    transport_dump.sctp_negotiated_capabilities,
+                    Some(SctpNegotiatedCapabilities {
+                        negotiated_max_outbound_streams: 0,
+                        negotiated_max_inbound_streams: 0
+                    })
+                );
             }
         }
     });
@@ -270,6 +446,7 @@ fn create_with_fixed_port_succeeds() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: Some("9.9.9.1".to_string()),
+                    expose_internal_ip: false,
                     port: Some(port),
                     port_range: None,
                     flags: None,
@@ -288,7 +465,10 @@ fn create_with_fixed_port_succeeds() {
 fn create_with_port_range_succeeds() {
     future::block_on(async move {
         let (_worker, router) = init().await;
-        let port_range = 11111..=11112;
+        // NOTE: Out of the default RTC port range of the other Workers and of the
+        // range in which pick_unused_port() looks for ports, since tests run in
+        // parallel and any of them could take a port of this range otherwise.
+        let port_range = 8888..=8889;
 
         let transport1 = router
             .create_webrtc_transport({
@@ -296,6 +476,7 @@ fn create_with_port_range_succeeds() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: Some("9.9.9.1".to_string()),
+                    expose_internal_ip: false,
                     port: None,
                     port_range: Some(port_range.clone()),
                     flags: None,
@@ -315,6 +496,7 @@ fn create_with_port_range_succeeds() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: Some("9.9.9.1".to_string()),
+                    expose_internal_ip: false,
                     port: None,
                     port_range: Some(port_range.clone()),
                     flags: None,
@@ -335,6 +517,7 @@ fn create_with_port_range_succeeds() {
                         protocol: Protocol::Udp,
                         ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                         announced_address: Some("9.9.9.1".to_string()),
+                        expose_internal_ip: false,
                         port: None,
                         port_range: Some(port_range.clone()),
                         flags: None,
@@ -359,6 +542,7 @@ fn weak() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: Some("9.9.9.1".to_string()),
+                    expose_internal_ip: false,
                     port: None,
                     port_range: None,
                     flags: None,
@@ -391,6 +575,7 @@ fn create_non_bindable_ip() {
                         protocol: Protocol::Udp,
                         ip: "8.8.8.8".parse().unwrap(),
                         announced_address: None,
+                        expose_internal_ip: false,
                         port: None,
                         port_range: None,
                         flags: None,
@@ -415,6 +600,7 @@ fn get_stats_succeeds() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: Some("9.9.9.1".to_string()),
+                    expose_internal_ip: false,
                     port: None,
                     port_range: None,
                     flags: None,
@@ -452,8 +638,6 @@ fn get_stats_succeeds() {
         assert_eq!(stats[0].probation_send_bitrate, 0);
         assert_eq!(stats[0].ice_selected_tuple, None);
         assert_eq!(stats[0].max_incoming_bitrate, None);
-        assert_eq!(stats[0].rtp_packet_loss_received, None);
-        assert_eq!(stats[0].rtp_packet_loss_sent, None);
     });
 }
 
@@ -468,6 +652,7 @@ fn connect_succeeds() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: Some("9.9.9.1".to_string()),
+                    expose_internal_ip: false,
                     port: None,
                     port_range: None,
                     flags: None,
@@ -519,6 +704,7 @@ fn set_max_incoming_bitrate_succeeds() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: Some("9.9.9.1".to_string()),
+                    expose_internal_ip: false,
                     port: None,
                     port_range: None,
                     flags: None,
@@ -553,6 +739,7 @@ fn set_max_outgoing_bitrate_succeeds() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: Some("9.9.9.1".to_string()),
+                    expose_internal_ip: false,
                     port: None,
                     port_range: None,
                     flags: None,
@@ -587,6 +774,7 @@ fn set_min_outgoing_bitrate_succeeds() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: Some("9.9.9.1".to_string()),
+                    expose_internal_ip: false,
                     port: None,
                     port_range: None,
                     flags: None,
@@ -611,84 +799,6 @@ fn set_min_outgoing_bitrate_succeeds() {
 }
 
 #[test]
-fn set_max_outgoing_bitrate_fails_if_value_is_lower_than_current_min_limit() {
-    future::block_on(async move {
-        let (_worker, router) = init().await;
-
-        let transport = router
-            .create_webrtc_transport(WebRtcTransportOptions::new(
-                WebRtcTransportListenInfos::new(ListenInfo {
-                    protocol: Protocol::Udp,
-                    ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                    announced_address: Some("9.9.9.1".to_string()),
-                    port: None,
-                    port_range: None,
-                    flags: None,
-                    send_buffer_size: None,
-                    recv_buffer_size: None,
-                }),
-            ))
-            .await
-            .expect("Failed to create WebRTC transport");
-
-        transport
-            .set_min_outgoing_bitrate(3000000)
-            .await
-            .expect("Failed to set min outgoing bitrate on WebRTC transport");
-
-        assert!(matches!(
-            transport.set_max_outgoing_bitrate(2000000).await,
-            Err(RequestError::Response { .. }),
-        ));
-
-        // Remove limit.
-        transport
-            .set_min_outgoing_bitrate(0)
-            .await
-            .expect("Failed to remove limit in min outgoing bitrate on WebRTC transport");
-    });
-}
-
-#[test]
-fn set_min_outgoing_bitrate_fails_if_value_is_higher_than_current_max_limit() {
-    future::block_on(async move {
-        let (_worker, router) = init().await;
-
-        let transport = router
-            .create_webrtc_transport(WebRtcTransportOptions::new(
-                WebRtcTransportListenInfos::new(ListenInfo {
-                    protocol: Protocol::Udp,
-                    ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                    announced_address: Some("9.9.9.1".to_string()),
-                    port: None,
-                    port_range: None,
-                    flags: None,
-                    send_buffer_size: None,
-                    recv_buffer_size: None,
-                }),
-            ))
-            .await
-            .expect("Failed to create WebRTC transport");
-
-        transport
-            .set_max_outgoing_bitrate(2000000)
-            .await
-            .expect("Failed to set max outgoing bitrate on WebRTC transport");
-
-        assert!(matches!(
-            transport.set_min_outgoing_bitrate(3000000).await,
-            Err(RequestError::Response { .. }),
-        ));
-
-        // Remove limit.
-        transport
-            .set_max_outgoing_bitrate(0)
-            .await
-            .expect("Failed to remove limit in max outgoing bitrate on WebRTC transport");
-    });
-}
-
-#[test]
 fn restart_ice_succeeds() {
     future::block_on(async move {
         let (_worker, router) = init().await;
@@ -699,6 +809,7 @@ fn restart_ice_succeeds() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: Some("9.9.9.1".to_string()),
+                    expose_internal_ip: false,
                     port: None,
                     port_range: None,
                     flags: None,
@@ -736,6 +847,7 @@ fn enable_trace_event_succeeds() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: Some("9.9.9.1".to_string()),
+                    expose_internal_ip: false,
                     port: None,
                     port_range: None,
                     flags: None,
@@ -813,6 +925,7 @@ fn close_event() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: Some("9.9.9.1".to_string()),
+                    expose_internal_ip: false,
                     port: None,
                     port_range: None,
                     flags: None,

@@ -4,13 +4,11 @@ mod tests;
 use crate::consumer::{Consumer, ConsumerId, ConsumerOptions};
 use crate::data_consumer::{DataConsumer, DataConsumerId, DataConsumerOptions, DataConsumerType};
 use crate::data_producer::{DataProducer, DataProducerId, DataProducerOptions, DataProducerType};
-use crate::data_structures::{AppData, ListenInfo, SctpState, TransportTuple};
+use crate::fbs::{FromFbs, TryFromFbs};
 use crate::messages::{PipeTransportConnectRequest, PipeTransportData, TransportCloseRequest};
 use crate::producer::{Producer, ProducerId, ProducerOptions};
 use crate::router::transport::{TransportImpl, TransportType};
 use crate::router::Router;
-use crate::sctp_parameters::{NumSctpStreams, SctpParameters};
-use crate::srtp_parameters::SrtpParameters;
 use crate::transport::{
     ConsumeDataError, ConsumeError, ProduceDataError, ProduceError, RecvRtpHeaderExtensions,
     RtpListener, SctpListener, Transport, TransportGeneric, TransportId, TransportTraceEventData,
@@ -21,7 +19,12 @@ use async_executor::Executor;
 use async_trait::async_trait;
 use event_listener_primitives::{Bag, BagOnce, HandlerId};
 use log::{debug, error};
-use mediasoup_sys::fbs::{notification, pipe_transport, response, transport};
+use mediasoup_sys::fbs::{notification, pipe_transport, response, sctp_association, transport};
+use mediasoup_types::data_structures::{AppData, ListenInfo, SctpState, TransportTuple};
+use mediasoup_types::sctp_parameters::{
+    SctpNegotiatedCapabilities, SctpParameters, SctpZeroChecksum,
+};
+use mediasoup_types::srtp_parameters::SrtpParameters;
 use nohash_hasher::IntMap;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -40,14 +43,32 @@ pub struct PipeTransportOptions {
     /// Create a SCTP association.
     /// Default false.
     pub enable_sctp: bool,
-    /// SCTP streams number.
-    pub num_sctp_streams: NumSctpStreams,
-    /// Maximum allowed size for SCTP messages sent by DataProducers.
-    /// Default 268_435_456.
-    pub max_sctp_message_size: u32,
-    /// Maximum SCTP send buffer used by DataConsumers.
-    /// Default 268_435_456.
+    /// Maximum allowed size for SCTP messages sent by DataConsumers (in bytes).
+    /// Default 262_144.
+    pub max_send_message_size: u32,
+    /// Maximum allowed size for SCTP messages received by DataProducers (in bytes).
+    /// Default 262_144.
+    pub max_receive_message_size: u32,
+    /// Maximum SCTP send buffer used by DataConsumers (in bytes).
+    /// Default 2_000_000.
     pub sctp_send_buffer_size: u32,
+    /// Per stream send queue size limit. Similar to `sctp_send_buffer_size`, but
+    /// limiting the size of individual streams.
+    /// Default 2_000_000.
+    pub sctp_per_stream_send_queue_limit: u32,
+    /// Maximum received window buffer size (in bytes). This should be a bit larger
+    /// than the largest sized message you want to be able to receive.
+    /// Default 5_242_880. Minimum 65_536.
+    pub sctp_max_receiver_window_buffer_size: u32,
+    /// SCTP default stream buffered amount low threshold (in bytes). When the
+    /// buffered amount of a DataConsumer stream drops to or below this value, the
+    /// buffered amount low event is emitted. It can be overridden per DataConsumer
+    /// via DataConsumer::set_buffered_amount_low_threshold().
+    /// Default 1024.
+    pub sctp_default_stream_buffered_amount_low_threshold: u32,
+    /// SCTP Zero Checksum (RFC 9653) alternate error detection method to announce.
+    /// Default `SctpZeroChecksum::None`.
+    pub sctp_zero_checksum: SctpZeroChecksum,
     /// Enable RTX and NACK for RTP retransmission. Useful if both Routers are located in different
     /// hosts and there is packet lost in the link. For this to work, both PipeTransports must
     /// enable this setting.
@@ -68,9 +89,13 @@ impl PipeTransportOptions {
         Self {
             listen_info,
             enable_sctp: false,
-            num_sctp_streams: NumSctpStreams::default(),
-            max_sctp_message_size: 268_435_456,
-            sctp_send_buffer_size: 268_435_456,
+            max_send_message_size: 262_144,
+            max_receive_message_size: 262_144,
+            sctp_send_buffer_size: 2_000_000,
+            sctp_per_stream_send_queue_limit: 2_000_000,
+            sctp_max_receiver_window_buffer_size: 5_242_880,
+            sctp_default_stream_buffered_amount_low_threshold: 1024,
+            sctp_zero_checksum: SctpZeroChecksum::None,
             enable_rtx: false,
             enable_srtp: false,
             app_data: AppData::default(),
@@ -94,9 +119,11 @@ pub struct PipeTransportDump {
     pub data_consumer_ids: Vec<DataConsumerId>,
     pub recv_rtp_header_extensions: RecvRtpHeaderExtensions,
     pub rtp_listener: RtpListener,
-    pub max_message_size: u32,
+    pub max_send_message_size: u32,
+    pub max_receive_message_size: u32,
     pub sctp_parameters: Option<SctpParameters>,
     pub sctp_state: Option<SctpState>,
+    pub sctp_negotiated_capabilities: Option<SctpNegotiatedCapabilities>,
     pub sctp_listener: Option<SctpListener>,
     pub trace_event_types: Vec<TransportTraceEventType>,
     // PipeTransport specific.
@@ -105,10 +132,11 @@ pub struct PipeTransportDump {
     pub srtp_parameters: Option<SrtpParameters>,
 }
 
-impl PipeTransportDump {
-    pub(crate) fn from_fbs(
-        dump: pipe_transport::DumpResponse,
-    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+impl<'a> TryFromFbs<'a> for PipeTransportDump {
+    type FbsType = pipe_transport::DumpResponse;
+    type Error = Box<dyn Error + Send + Sync>;
+
+    fn try_from_fbs(dump: Self::FbsType) -> Result<Self, Self::Error> {
         Ok(Self {
             // Common to all Transports.
             id: dump.base.id.parse()?,
@@ -152,28 +180,27 @@ impl PipeTransportDump {
             recv_rtp_header_extensions: RecvRtpHeaderExtensions::from_fbs(
                 dump.base.recv_rtp_header_extensions.as_ref(),
             ),
-            rtp_listener: RtpListener::from_fbs(dump.base.rtp_listener.as_ref())?,
-            max_message_size: dump.base.max_message_size,
+            rtp_listener: RtpListener::try_from_fbs(*dump.base.rtp_listener)?,
+            max_send_message_size: dump.base.max_send_message_size,
+            max_receive_message_size: dump.base.max_receive_message_size,
             sctp_parameters: dump
                 .base
                 .sctp_parameters
                 .as_ref()
                 .map(|parameters| SctpParameters::from_fbs(parameters.as_ref())),
-            sctp_state: dump
+            sctp_state: FromFbs::from_fbs(&dump.base.sctp_state),
+            sctp_negotiated_capabilities: dump
                 .base
-                .sctp_state
-                .map(|state| SctpState::from_fbs(&state)),
+                .sctp_negotiated_capabilities
+                .as_ref()
+                .map(|caps| SctpNegotiatedCapabilities::from_fbs(caps)),
             sctp_listener: dump.base.sctp_listener.as_ref().map(|listener| {
-                SctpListener::from_fbs(listener.as_ref()).expect("Error parsing SctpListner")
+                SctpListener::try_from_fbs(listener.as_ref().clone())
+                    .expect("Error parsing SctpListner")
             }),
-            trace_event_types: dump
-                .base
-                .trace_event_types
-                .iter()
-                .map(TransportTraceEventType::from_fbs)
-                .collect(),
+            trace_event_types: FromFbs::from_fbs(&dump.base.trace_event_types),
             // PipeTransport specific.
-            tuple: TransportTuple::from_fbs(dump.tuple.as_ref()),
+            tuple: TransportTuple::from_fbs(&dump.tuple),
             rtx: dump.rtx,
             srtp_parameters: dump
                 .srtp_parameters
@@ -194,42 +221,40 @@ pub struct PipeTransportStat {
     pub timestamp: u64,
     pub sctp_state: Option<SctpState>,
     pub bytes_received: u64,
-    pub recv_bitrate: u32,
+    pub recv_bitrate: u64,
     pub bytes_sent: u64,
-    pub send_bitrate: u32,
+    pub send_bitrate: u64,
     pub rtp_bytes_received: u64,
-    pub rtp_recv_bitrate: u32,
+    pub rtp_recv_bitrate: u64,
     pub rtp_bytes_sent: u64,
-    pub rtp_send_bitrate: u32,
+    pub rtp_send_bitrate: u64,
     pub rtx_bytes_received: u64,
-    pub rtx_recv_bitrate: u32,
+    pub rtx_recv_bitrate: u64,
     pub rtx_bytes_sent: u64,
-    pub rtx_send_bitrate: u32,
+    pub rtx_send_bitrate: u64,
     pub probation_bytes_sent: u64,
-    pub probation_send_bitrate: u32,
+    pub probation_send_bitrate: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub available_outgoing_bitrate: Option<u32>,
+    pub available_outgoing_bitrate: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub available_incoming_bitrate: Option<u32>,
-    pub max_incoming_bitrate: Option<u32>,
-    pub max_outgoing_bitrate: Option<u32>,
-    pub min_outgoing_bitrate: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rtp_packet_loss_received: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rtp_packet_loss_sent: Option<f64>,
+    pub available_incoming_bitrate: Option<u64>,
+    pub max_incoming_bitrate: Option<u64>,
+    pub max_outgoing_bitrate: Option<u64>,
+    pub min_outgoing_bitrate: Option<u64>,
+    pub round_trip_time: Option<f32>,
     // PipeTransport specific.
     pub tuple: TransportTuple,
 }
 
-impl PipeTransportStat {
-    pub(crate) fn from_fbs(
-        stats: pipe_transport::GetStatsResponse,
-    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+impl<'a> TryFromFbs<'a> for PipeTransportStat {
+    type FbsType = pipe_transport::GetStatsResponse;
+    type Error = Box<dyn Error + Send + Sync>;
+
+    fn try_from_fbs(stats: Self::FbsType) -> Result<Self, Self::Error> {
         Ok(Self {
             transport_id: stats.base.transport_id.parse()?,
             timestamp: stats.base.timestamp,
-            sctp_state: stats.base.sctp_state.as_ref().map(SctpState::from_fbs),
+            sctp_state: FromFbs::from_fbs(&stats.base.sctp_state),
             bytes_received: stats.base.bytes_received,
             recv_bitrate: stats.base.recv_bitrate,
             bytes_sent: stats.base.bytes_sent,
@@ -249,8 +274,7 @@ impl PipeTransportStat {
             max_incoming_bitrate: stats.base.max_incoming_bitrate,
             max_outgoing_bitrate: stats.base.max_outgoing_bitrate,
             min_outgoing_bitrate: stats.base.min_outgoing_bitrate,
-            rtp_packet_loss_received: stats.base.rtp_packet_loss_received,
-            rtp_packet_loss_sent: stats.base.rtp_packet_loss_sent,
+            round_trip_time: stats.base.round_trip_time,
             // PlainTransport specific.
             tuple: TransportTuple::from_fbs(stats.tuple.as_ref()),
         })
@@ -290,13 +314,18 @@ enum Notification {
     SctpStateChange {
         sctp_state: SctpState,
     },
+    #[serde(rename_all = "camelCase")]
+    SctpNegotiatedCapabilities {
+        negotiated_capabilities: SctpNegotiatedCapabilities,
+    },
     Trace(TransportTraceEventData),
 }
 
-impl Notification {
-    pub(crate) fn from_fbs(
-        notification: notification::NotificationRef<'_>,
-    ) -> Result<Self, NotificationParseError> {
+impl<'a> TryFromFbs<'a> for Notification {
+    type FbsType = notification::NotificationRef<'a>;
+    type Error = NotificationParseError;
+
+    fn try_from_fbs(notification: Self::FbsType) -> Result<Self, Self::Error> {
         match notification.event().unwrap() {
             notification::Event::TransportSctpStateChange => {
                 let Ok(Some(notification::BodyRef::TransportSctpStateChangeNotification(body))) =
@@ -309,6 +338,25 @@ impl Notification {
 
                 Ok(Notification::SctpStateChange { sctp_state })
             }
+            notification::Event::TransportSctpNegotiatedCapabilities => {
+                let Ok(Some(
+                    notification::BodyRef::TransportSctpNegotiatedCapabilitiesNotification(body),
+                )) = notification.body()
+                else {
+                    panic!("Wrong message from worker: {notification:?}");
+                };
+
+                let negotiated_capabilities = SctpNegotiatedCapabilities::from_fbs(
+                    &sctp_association::SctpNegotiatedCapabilities::try_from(
+                        body.negotiated_capabilities().unwrap().unwrap(),
+                    )
+                    .unwrap(),
+                );
+
+                Ok(Notification::SctpNegotiatedCapabilities {
+                    negotiated_capabilities,
+                })
+            }
             notification::Event::TransportTrace => {
                 let Ok(Some(notification::BodyRef::TransportTraceNotification(body))) =
                     notification.body()
@@ -317,7 +365,7 @@ impl Notification {
                 };
 
                 let trace_notification_fbs = transport::TraceNotification::try_from(body).unwrap();
-                let trace_notification = TransportTraceEventData::from_fbs(trace_notification_fbs);
+                let trace_notification = TransportTraceEventData::from_fbs(&trace_notification_fbs);
 
                 Ok(Notification::Trace(trace_notification))
             }
@@ -329,7 +377,8 @@ impl Notification {
 struct Inner {
     id: TransportId,
     next_mid_for_consumers: AtomicUsize,
-    used_sctp_stream_ids: Mutex<IntMap<u16, bool>>,
+    used_sctp_stream_ids: Mutex<Vec<bool>>,
+    next_sctp_stream_id: Mutex<u16>,
     cname_for_producers: Mutex<Option<String>>,
     executor: Arc<Executor<'static>>,
     channel: Channel,
@@ -338,6 +387,7 @@ struct Inner {
     app_data: AppData,
     // Make sure router is not dropped until this transport is not dropped
     router: Router,
+    sctp_negotiated_capabilities: Mutex<Option<SctpNegotiatedCapabilities>>,
     closed: AtomicBool,
     // Drop subscription to transport-specific notifications when transport itself is dropped
     _subscription_handler: Mutex<Option<SubscriptionHandler>>,
@@ -368,8 +418,14 @@ impl Inner {
 
                 self.executor
                     .spawn(async move {
-                        if let Err(error) = channel.request(router_id, request).await {
-                            error!("transport closing failed on drop: {}", error);
+                        match channel.request(router_id, request).await {
+                            Err(RequestError::ChannelClosed) => {
+                                debug!("transport closing failed on drop: Channel already closed");
+                            }
+                            Err(error) => {
+                                error!("transport closing failed on drop: {}", error);
+                            }
+                            Ok(_) => {}
                         }
                     })
                     .detach();
@@ -428,7 +484,11 @@ impl Transport for PipeTransport {
         debug!("produce()");
 
         let producer = self
-            .produce_impl(producer_options, TransportType::Pipe)
+            .produce_impl(
+                producer_options,
+                TransportType::Pipe,
+                /* enable_bwe */ false,
+            )
             .await?;
 
         self.inner.handlers.new_producer.call_simple(&producer);
@@ -440,7 +500,12 @@ impl Transport for PipeTransport {
         debug!("consume()");
 
         let consumer = self
-            .consume_impl(consumer_options, TransportType::Pipe, self.inner.data.rtx)
+            .consume_impl(
+                consumer_options,
+                TransportType::Pipe,
+                self.inner.data.rtx,
+                /* enable_bwe */ false,
+            )
             .await?;
 
         self.inner.handlers.new_consumer.call_simple(&consumer);
@@ -558,22 +623,26 @@ impl TransportGeneric for PipeTransport {
     async fn dump(&self) -> Result<Self::Dump, RequestError> {
         debug!("dump()");
 
-        if let response::Body::PipeTransportDumpResponse(data) = self.dump_impl().await? {
-            Ok(PipeTransportDump::from_fbs(*data).expect("Error parsing dump response"))
+        let response = self.dump_impl().await?;
+
+        if let response::Body::PipeTransportDumpResponse(data) = response {
+            Ok(PipeTransportDump::try_from_fbs(*data)
+                .expect("Error parsing dump response: {response:?}"))
         } else {
-            panic!("Wrong message from worker");
+            panic!("Wrong message from worker: {response:?}");
         }
     }
 
     async fn get_stats(&self) -> Result<Vec<Self::Stat>, RequestError> {
         debug!("get_stats()");
 
-        if let response::Body::PipeTransportGetStatsResponse(data) = self.get_stats_impl().await? {
-            Ok(vec![
-                PipeTransportStat::from_fbs(*data).expect("Error parsing dump response")
-            ])
+        let response = self.get_stats_impl().await?;
+
+        if let response::Body::PipeTransportGetStatsResponse(data) = response {
+            Ok(vec![PipeTransportStat::try_from_fbs(*data)
+                .expect("Error parsing dump response: {response:?}")])
         } else {
-            panic!("Wrong message from worker");
+            panic!("Wrong message from worker: {response:?}");
         }
     }
 }
@@ -591,12 +660,23 @@ impl TransportImpl for PipeTransport {
         &self.inner.next_mid_for_consumers
     }
 
-    fn used_sctp_stream_ids(&self) -> &Mutex<IntMap<u16, bool>> {
+    fn cname_for_producers(&self) -> &Mutex<Option<String>> {
+        &self.inner.cname_for_producers
+    }
+
+    fn sctp_negotiated_max_outbound_streams(&self) -> Option<u16> {
+        self.inner
+            .sctp_negotiated_capabilities
+            .lock()
+            .map(|caps| caps.negotiated_max_outbound_streams)
+    }
+
+    fn used_sctp_stream_ids(&self) -> &Mutex<Vec<bool>> {
         &self.inner.used_sctp_stream_ids
     }
 
-    fn cname_for_producers(&self) -> &Mutex<Option<String>> {
-        &self.inner.cname_for_producers
+    fn next_sctp_stream_id(&self) -> &Mutex<u16> {
+        &self.inner.next_sctp_stream_id
     }
 }
 
@@ -613,13 +693,15 @@ impl PipeTransport {
 
         let handlers = Arc::<Handlers>::default();
         let data = Arc::new(data);
+        let sctp_negotiated_capabilities = Arc::new(Mutex::new(None::<SctpNegotiatedCapabilities>));
 
         let subscription_handler = {
             let handlers = Arc::clone(&handlers);
             let data = Arc::clone(&data);
+            let sctp_negotiated_capabilities = Arc::clone(&sctp_negotiated_capabilities);
 
             channel.subscribe_to_notifications(id.into(), move |notification| {
-                match Notification::from_fbs(notification) {
+                match Notification::try_from_fbs(notification) {
                     Ok(notification) => match notification {
                         Notification::SctpStateChange { sctp_state } => {
                             data.sctp_state.lock().replace(sctp_state);
@@ -627,6 +709,13 @@ impl PipeTransport {
                             handlers.sctp_state_change.call(|callback| {
                                 callback(sctp_state);
                             });
+                        }
+                        Notification::SctpNegotiatedCapabilities {
+                            negotiated_capabilities,
+                        } => {
+                            sctp_negotiated_capabilities
+                                .lock()
+                                .replace(negotiated_capabilities);
                         }
                         Notification::Trace(trace_event_data) => {
                             handlers.trace.call_simple(&trace_event_data);
@@ -640,16 +729,11 @@ impl PipeTransport {
         };
 
         let next_mid_for_consumers = AtomicUsize::default();
-        let used_sctp_stream_ids = Mutex::new({
-            let mut used_used_sctp_stream_ids = IntMap::default();
-            if let Some(sctp_parameters) = &data.sctp_parameters {
-                for i in 0..sctp_parameters.mis {
-                    used_used_sctp_stream_ids.insert(i, false);
-                }
-            }
-            used_used_sctp_stream_ids
-        });
+        // NOTE: 65535 is the maximum number of streams in a SCTP association.
+        let used_sctp_stream_ids = Mutex::new(vec![false; 65535]);
+        let next_sctp_stream_id = Mutex::new(0);
         let cname_for_producers = Mutex::new(None);
+        let sctp_negotiated_capabilities = Mutex::new(None);
         let inner_weak = Arc::<Mutex<Option<Weak<Inner>>>>::default();
         let on_router_close_handler = router.on_close({
             let inner_weak = Arc::clone(&inner_weak);
@@ -666,6 +750,7 @@ impl PipeTransport {
             id,
             next_mid_for_consumers,
             used_sctp_stream_ids,
+            next_sctp_stream_id,
             cname_for_producers,
             executor,
             channel,
@@ -673,6 +758,7 @@ impl PipeTransport {
             data,
             app_data,
             router,
+            sctp_negotiated_capabilities,
             closed: AtomicBool::new(false),
             _subscription_handler: Mutex::new(subscription_handler),
             _on_router_close_handler: Mutex::new(on_router_close_handler),
@@ -710,7 +796,7 @@ impl PipeTransport {
 
     /// Set maximum incoming bitrate for media streams sent by the remote endpoint over this
     /// transport.
-    pub async fn set_max_incoming_bitrate(&self, bitrate: u32) -> Result<(), RequestError> {
+    pub async fn set_max_incoming_bitrate(&self, bitrate: u64) -> Result<(), RequestError> {
         debug!("set_max_incoming_bitrate() [bitrate:{}]", bitrate);
 
         self.set_max_incoming_bitrate_impl(bitrate).await
@@ -739,6 +825,12 @@ impl PipeTransport {
     #[must_use]
     pub fn sctp_state(&self) -> Option<SctpState> {
         *self.inner.data.sctp_state.lock()
+    }
+
+    /// SCTP negotiated capabilities. Or `None` if SCTP is not connected.
+    #[must_use]
+    pub fn sctp_negotiated_capabilities(&self) -> Option<SctpNegotiatedCapabilities> {
+        *self.inner.sctp_negotiated_capabilities.lock()
     }
 
     /// Local SRTP parameters representing the crypto suite and key material used to encrypt sending

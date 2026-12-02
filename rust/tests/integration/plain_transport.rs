@@ -1,18 +1,19 @@
 use futures_lite::future;
 use hash_hasher::HashedSet;
-#[cfg(not(target_os = "windows"))]
-use mediasoup::data_structures::SocketFlags;
-use mediasoup::data_structures::{AppData, ListenInfo, Protocol, SctpState, TransportTuple};
 use mediasoup::plain_transport::{PlainTransportOptions, PlainTransportRemoteParameters};
 use mediasoup::prelude::*;
 use mediasoup::router::{Router, RouterOptions};
-use mediasoup::rtp_parameters::{
-    MimeTypeAudio, MimeTypeVideo, RtpCodecCapability, RtpCodecParametersParameters,
-};
-use mediasoup::sctp_parameters::SctpParameters;
-use mediasoup::srtp_parameters::{SrtpCryptoSuite, SrtpParameters};
 use mediasoup::worker::{RequestError, Worker, WorkerSettings};
 use mediasoup::worker_manager::WorkerManager;
+#[cfg(not(target_os = "windows"))]
+use mediasoup_types::data_structures::SocketFlags;
+use mediasoup_types::data_structures::{AppData, ListenInfo, Protocol, SctpState, TransportTuple};
+use mediasoup_types::rtp_parameters::{
+    MimeTypeAudio, MimeTypeVideo, RtpCodecCapability, RtpCodecParametersParameters,
+    RtpHeaderExtension, RtpHeaderExtensionDirection,
+};
+use mediasoup_types::sctp_parameters::{SctpNegotiatedCapabilities, SctpParameters};
+use mediasoup_types::srtp_parameters::{SrtpCryptoSuite, SrtpParameters};
 use portpicker::pick_unused_port;
 use std::env;
 use std::net::{IpAddr, Ipv4Addr};
@@ -59,6 +60,155 @@ fn media_codecs() -> Vec<RtpCodecCapability> {
     ]
 }
 
+fn video_rtp_parameters(rtcp_feedback: Vec<RtcpFeedback>) -> RtpParameters {
+    RtpParameters {
+        mid: Some("VIDEO".to_string()),
+        codecs: vec![RtpCodecParameters::Video {
+            mime_type: MimeTypeVideo::Vp8,
+            payload_type: 112,
+            clock_rate: NonZeroU32::new(90000).unwrap(),
+            parameters: RtpCodecParametersParameters::default(),
+            rtcp_feedback,
+        }],
+        header_extensions: vec![
+            RtpHeaderExtensionParameters {
+                uri: RtpHeaderExtensionUri::AbsSendTime,
+                id: 4,
+                encrypt: false,
+            },
+            RtpHeaderExtensionParameters {
+                uri: RtpHeaderExtensionUri::TransportWideCcDraft01,
+                id: 5,
+                encrypt: false,
+            },
+            RtpHeaderExtensionParameters {
+                uri: RtpHeaderExtensionUri::VideoOrientation,
+                id: 13,
+                encrypt: false,
+            },
+        ],
+        encodings: vec![RtpEncodingParameters {
+            ssrc: Some(22222222),
+            ..RtpEncodingParameters::default()
+        }],
+        rtcp: RtcpParameters {
+            cname: Some("video-1".to_string()),
+            ..RtcpParameters::default()
+        },
+        msid: None,
+    }
+}
+
+fn consumer_device_capabilities() -> RtpCapabilities {
+    RtpCapabilities {
+        codecs: vec![RtpCodecCapability::Video {
+            mime_type: MimeTypeVideo::Vp8,
+            preferred_payload_type: Some(101),
+            clock_rate: NonZeroU32::new(90000).unwrap(),
+            parameters: RtpCodecParametersParameters::default(),
+            rtcp_feedback: vec![
+                RtcpFeedback::NackPli,
+                RtcpFeedback::GoogRemb,
+                RtcpFeedback::TransportCc,
+            ],
+        }],
+        header_extensions: vec![
+            RtpHeaderExtension {
+                kind: MediaKind::Video,
+                uri: RtpHeaderExtensionUri::AbsSendTime,
+                preferred_id: 4,
+                preferred_encrypt: false,
+                direction: RtpHeaderExtensionDirection::SendRecv,
+            },
+            RtpHeaderExtension {
+                kind: MediaKind::Video,
+                uri: RtpHeaderExtensionUri::TransportWideCcDraft01,
+                preferred_id: 5,
+                preferred_encrypt: false,
+                direction: RtpHeaderExtensionDirection::SendRecv,
+            },
+        ],
+    }
+}
+
+#[test]
+fn enable_bwe_false_removes_bwe_stuff() {
+    future::block_on(async move {
+        let (_worker, router) = init().await;
+
+        let mut transport_options = PlainTransportOptions::new(ListenInfo {
+            protocol: Protocol::Udp,
+            ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            announced_address: None,
+            expose_internal_ip: false,
+            port: None,
+            port_range: None,
+            flags: None,
+            send_buffer_size: None,
+            recv_buffer_size: None,
+        });
+
+        transport_options.enable_bwe = false;
+
+        let transport = router
+            .create_plain_transport(transport_options)
+            .await
+            .expect("Failed to create plain transport");
+
+        let producer = transport
+            .produce(ProducerOptions::new(
+                MediaKind::Video,
+                video_rtp_parameters(vec![
+                    RtcpFeedback::NackPli,
+                    RtcpFeedback::GoogRemb,
+                    RtcpFeedback::TransportCc,
+                ]),
+            ))
+            .await
+            .expect("Failed to produce video");
+
+        assert_eq!(
+            producer
+                .rtp_parameters()
+                .header_extensions
+                .iter()
+                .map(|ext| ext.uri)
+                .collect::<Vec<_>>(),
+            vec![RtpHeaderExtensionUri::VideoOrientation],
+        );
+
+        assert_eq!(
+            producer.rtp_parameters().codecs[0].rtcp_feedback(),
+            &vec![RtcpFeedback::NackPli],
+        );
+
+        // Consume with capabilities that do include the BWE header extensions and RTCP feedback.
+        let consumer = transport
+            .consume(ConsumerOptions::new(
+                producer.id(),
+                consumer_device_capabilities(),
+            ))
+            .await
+            .expect("Failed to consume video");
+
+        for header_extension in &consumer.rtp_parameters().header_extensions {
+            assert!(!matches!(
+                header_extension.uri,
+                RtpHeaderExtensionUri::AbsSendTime | RtpHeaderExtensionUri::TransportWideCcDraft01
+            ));
+        }
+
+        for codec in &consumer.rtp_parameters().codecs {
+            for fb in codec.rtcp_feedback() {
+                assert!(!matches!(
+                    fb,
+                    RtcpFeedback::GoogRemb | RtcpFeedback::TransportCc
+                ));
+            }
+        }
+    });
+}
+
 async fn init() -> (Worker, Router) {
     {
         let mut builder = env_logger::builder();
@@ -95,6 +245,7 @@ fn create_succeeds() {
                         protocol: Protocol::Udp,
                         ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                         announced_address: Some("4.4.4.4".to_string()),
+                        expose_internal_ip: false,
                         port: None,
                         port_range: None,
                         flags: None,
@@ -135,6 +286,7 @@ fn create_succeeds() {
                         protocol: Protocol::Udp,
                         ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                         announced_address: Some("9.9.9.1".to_string()),
+                        expose_internal_ip: false,
                         port: None,
                         port_range: None,
                         flags: None,
@@ -178,14 +330,23 @@ fn create_succeeds() {
             assert_eq!(
                 transport1.sctp_parameters(),
                 Some(SctpParameters {
-                    port: 5000,
-                    os: 1024,
-                    mis: 1024,
+                    port: 5_000,
+                    max_send_message_size: 262_144,
+                    max_receive_message_size: 262_144,
+                    send_buffer_size: 2_000_000,
+                    per_stream_send_queue_limit: 2_000_000,
+                    max_receiver_window_buffer_size: 5_242_880,
+                    is_data_channel: false,
+
+                    // TODO: SCTP: For backwards compatibility. Remove them in the future.
+                    os: 65535,
+                    mis: 65535,
                     max_message_size: 262_144,
                 }),
             );
-            assert_eq!(transport1.sctp_state(), Some(SctpState::New));
             assert_eq!(transport1.srtp_parameters(), None);
+            assert_eq!(transport1.sctp_state(), Some(SctpState::New));
+            assert_eq!(transport1.sctp_negotiated_capabilities(), None);
 
             {
                 let transport_dump = transport1
@@ -199,8 +360,15 @@ fn create_succeeds() {
                 assert_eq!(transport_dump.consumer_ids, vec![]);
                 assert_eq!(transport_dump.tuple, transport1.tuple());
                 assert_eq!(transport_dump.rtcp_tuple, transport1.rtcp_tuple());
-                assert_eq!(transport_dump.srtp_parameters, transport1.srtp_parameters());
                 assert_eq!(transport_dump.sctp_state, transport1.sctp_state());
+                assert_eq!(transport_dump.srtp_parameters, transport1.srtp_parameters());
+                assert_eq!(
+                    transport_dump.sctp_negotiated_capabilities,
+                    Some(SctpNegotiatedCapabilities {
+                        negotiated_max_outbound_streams: 0,
+                        negotiated_max_inbound_streams: 0
+                    })
+                );
             }
         }
 
@@ -212,6 +380,7 @@ fn create_succeeds() {
                         protocol: Protocol::Udp,
                         ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                         announced_address: None,
+                        expose_internal_ip: false,
                         port: None,
                         port_range: None,
                         flags: None,
@@ -224,6 +393,7 @@ fn create_succeeds() {
                         protocol: Protocol::Udp,
                         ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                         announced_address: None,
+                        expose_internal_ip: false,
                         port: Some(rtcp_port),
                         port_range: None,
                         flags: None,
@@ -295,6 +465,7 @@ fn create_with_fixed_port_succeeds() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: Some("4.4.4.4".to_string()),
+                    expose_internal_ip: false,
                     port: Some(port),
                     port_range: None,
                     flags: None,
@@ -320,6 +491,7 @@ fn weak() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: Some("4.4.4.4".to_string()),
+                    expose_internal_ip: false,
                     port: None,
                     port_range: None,
                     flags: None,
@@ -355,6 +527,7 @@ fn create_enable_srtp_succeeds() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: Some("9.9.9.1".to_string()),
+                    expose_internal_ip: false,
                     port: None,
                     port_range: None,
                     flags: None,
@@ -412,6 +585,76 @@ fn create_enable_srtp_succeeds() {
 }
 
 #[test]
+fn connect_enable_srtp_comedia_succeeds() {
+    future::block_on(async move {
+        let (_worker, router) = init().await;
+
+        let transport = router
+            .create_plain_transport({
+                let mut plain_transport_options = PlainTransportOptions::new(ListenInfo {
+                    protocol: Protocol::Udp,
+                    ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    announced_address: None,
+                    expose_internal_ip: false,
+                    port: None,
+                    port_range: None,
+                    flags: None,
+                    send_buffer_size: None,
+                    recv_buffer_size: None,
+                });
+                plain_transport_options.enable_srtp = true;
+                plain_transport_options.comedia = true;
+
+                plain_transport_options
+            })
+            .await
+            .expect("Failed to create Plain transport");
+
+        // Use default cryptoSuite: 'AES_CM_128_HMAC_SHA1_80'.
+        assert_eq!(
+            transport.srtp_parameters().unwrap().crypto_suite,
+            SrtpCryptoSuite::AesCm128HmacSha180,
+        );
+
+        // In comedia mode the remote endpoint is not known until the first
+        // packet is received, so the tuple has no remote info yet.
+        assert!(matches!(
+            transport.tuple(),
+            TransportTuple::LocalOnly { .. }
+        ));
+
+        // connect() with just srtp_parameters (no ip/port) must succeed even
+        // though the worker's connect response carries no tuple.
+        transport
+            .connect(PlainTransportRemoteParameters {
+                ip: None,
+                port: None,
+                rtcp_port: None,
+                srtp_parameters: Some(SrtpParameters {
+                    crypto_suite: SrtpCryptoSuite::AeadAes256Gcm,
+                    key_base64: "YTdjcDBvY2JoMGY5YXNlNDc0eDJsdGgwaWRvNnJsamRrdG16aWVpZHphdHo="
+                        .to_string(),
+                }),
+            })
+            .await
+            .expect("Failed to establish Plain transport connection");
+
+        // The remote SRTP crypto suite has been applied.
+        assert_eq!(
+            transport.srtp_parameters().unwrap().crypto_suite,
+            SrtpCryptoSuite::AeadAes256Gcm,
+        );
+        assert_eq!(transport.srtp_parameters().unwrap().key_base64.len(), 60);
+
+        // The tuple is still local-only; comedia will latch the remote later.
+        assert!(matches!(
+            transport.tuple(),
+            TransportTuple::LocalOnly { .. }
+        ));
+    });
+}
+
+#[test]
 fn create_non_bindable_ip() {
     future::block_on(async move {
         let (_worker, router) = init().await;
@@ -422,6 +665,7 @@ fn create_non_bindable_ip() {
                     protocol: Protocol::Udp,
                     ip: "8.8.8.8".parse().unwrap(),
                     announced_address: None,
+                    expose_internal_ip: false,
                     port: None,
                     port_range: None,
                     flags: None,
@@ -449,6 +693,7 @@ fn create_two_transports_binding_to_same_ip_port_with_udp_reuse_port_flag_succee
                     protocol: Protocol::Udp,
                     ip: multicast_ip,
                     announced_address: None,
+                    expose_internal_ip: false,
                     port: Some(port),
                     port_range: None,
                     // NOTE: ipv6Only flag will be ignored since ip is IPv4.
@@ -469,6 +714,7 @@ fn create_two_transports_binding_to_same_ip_port_with_udp_reuse_port_flag_succee
                     protocol: Protocol::Udp,
                     ip: multicast_ip,
                     announced_address: None,
+                    expose_internal_ip: false,
                     port: Some(port),
                     port_range: None,
                     flags: Some(SocketFlags {
@@ -502,6 +748,7 @@ fn create_two_transports_binding_to_same_ip_port_without_udp_reuse_port_flag_fai
                     protocol: Protocol::Udp,
                     ip: multicast_ip,
                     announced_address: None,
+                    expose_internal_ip: false,
                     port: Some(port),
                     port_range: None,
                     flags: Some(SocketFlags {
@@ -521,6 +768,7 @@ fn create_two_transports_binding_to_same_ip_port_without_udp_reuse_port_flag_fai
                     protocol: Protocol::Udp,
                     ip: multicast_ip,
                     announced_address: None,
+                    expose_internal_ip: false,
                     port: Some(port),
                     port_range: None,
                     flags: Some(SocketFlags {
@@ -549,6 +797,7 @@ fn get_stats_succeeds() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: Some("4.4.4.4".to_string()),
+                    expose_internal_ip: false,
                     port: None,
                     port_range: None,
                     flags: None,
@@ -583,8 +832,6 @@ fn get_stats_succeeds() {
         assert_eq!(stats[0].rtx_send_bitrate, 0);
         assert_eq!(stats[0].probation_bytes_sent, 0);
         assert_eq!(stats[0].probation_send_bitrate, 0);
-        assert_eq!(stats[0].rtp_packet_loss_received, None);
-        assert_eq!(stats[0].rtp_packet_loss_sent, None);
         assert!(matches!(stats[0].tuple, TransportTuple::LocalOnly { .. },));
         if let TransportTuple::LocalOnly {
             local_address,
@@ -610,6 +857,7 @@ fn connect_succeeds() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: Some("4.4.4.4".to_string()),
+                    expose_internal_ip: false,
                     port: None,
                     port_range: None,
                     flags: None,
@@ -687,6 +935,7 @@ fn connect_wrong_arguments() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: Some("4.4.4.4".to_string()),
+                    expose_internal_ip: false,
                     port: None,
                     port_range: None,
                     flags: None,
@@ -729,6 +978,7 @@ fn close_event() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: Some("4.4.4.4".to_string()),
+                    expose_internal_ip: false,
                     port: None,
                     port_range: None,
                     flags: None,

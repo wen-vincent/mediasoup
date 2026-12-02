@@ -1,22 +1,22 @@
 use async_io::Timer;
 use futures_lite::future;
 use hash_hasher::{HashedMap, HashedSet};
-use mediasoup::data_structures::{AppData, ListenInfo, Protocol};
 use mediasoup::prelude::*;
 use mediasoup::producer::{ProducerOptions, ProducerTraceEventType, ProducerType};
 use mediasoup::router::{Router, RouterOptions};
-use mediasoup::rtp_parameters::{
-    MediaKind, MimeTypeAudio, MimeTypeVideo, RtcpFeedback, RtcpParameters, RtpCodecCapability,
-    RtpCodecParameters, RtpCodecParametersParameters, RtpEncodingParameters,
-    RtpEncodingParametersRtx, RtpHeaderExtensionParameters, RtpHeaderExtensionUri, RtpParameters,
-};
-use mediasoup::scalability_modes::ScalabilityMode;
 use mediasoup::transport::ProduceError;
 use mediasoup::webrtc_transport::{
     WebRtcTransport, WebRtcTransportListenInfos, WebRtcTransportOptions,
 };
 use mediasoup::worker::{Worker, WorkerSettings};
 use mediasoup::worker_manager::WorkerManager;
+use mediasoup_types::data_structures::{AppData, ListenInfo, Protocol};
+use mediasoup_types::rtp_parameters::{
+    MediaKind, MimeTypeAudio, MimeTypeVideo, RtcpFeedback, RtcpParameters, RtpCodecCapability,
+    RtpCodecParameters, RtpCodecParametersParameters, RtpEncodingParameters,
+    RtpEncodingParametersRtx, RtpHeaderExtensionParameters, RtpHeaderExtensionUri, RtpParameters,
+};
+use mediasoup_types::scalability_modes::ScalabilityMode;
 use std::env;
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::{NonZeroU32, NonZeroU8};
@@ -86,7 +86,7 @@ fn audio_producer_options() -> ProducerOptions {
                     encrypt: false,
                 },
                 RtpHeaderExtensionParameters {
-                    uri: RtpHeaderExtensionUri::AudioLevel,
+                    uri: RtpHeaderExtensionUri::SsrcAudioLevel,
                     id: 12,
                     encrypt: false,
                 },
@@ -97,6 +97,7 @@ fn audio_producer_options() -> ProducerOptions {
                 cname: Some("audio-1".to_string()),
                 ..RtcpParameters::default()
             },
+            msid: None,
         },
     );
 
@@ -150,6 +151,7 @@ fn video_producer_options() -> ProducerOptions {
                     ssrc: Some(22222222),
                     rtx: Some(RtpEncodingParametersRtx { ssrc: 22222223 }),
                     scalability_mode: "L1T3".parse().unwrap(),
+                    max_bitrate: Some(2000000),
                     ..RtpEncodingParameters::default()
                 },
                 RtpEncodingParameters {
@@ -172,6 +174,7 @@ fn video_producer_options() -> ProducerOptions {
                 cname: Some("video-1".to_string()),
                 ..RtcpParameters::default()
             },
+            msid: None,
         },
     );
 
@@ -206,6 +209,7 @@ async fn init() -> (Worker, Router, WebRtcTransport, WebRtcTransport) {
             protocol: Protocol::Udp,
             ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             announced_address: None,
+            expose_internal_ip: false,
             port: None,
             port_range: None,
             flags: None,
@@ -414,6 +418,7 @@ fn produce_wrong_arguments() {
             let produce_result = transport_1
                 .produce(ProducerOptions::new(MediaKind::Video, {
                     let mut parameters = RtpParameters::default();
+
                     parameters.codecs = vec![
                         RtpCodecParameters::Video {
                             mime_type: MimeTypeVideo::H264,
@@ -440,6 +445,7 @@ fn produce_wrong_arguments() {
                         cname: Some("qwerty".to_string()),
                         ..RtcpParameters::default()
                     };
+
                     parameters
                 }))
                 .await;
@@ -452,6 +458,7 @@ fn produce_wrong_arguments() {
             let produce_result = transport_1
                 .produce(ProducerOptions::new(MediaKind::Video, {
                     let mut parameters = RtpParameters::default();
+
                     parameters.codecs = vec![
                         RtpCodecParameters::Video {
                             mime_type: MimeTypeVideo::H264,
@@ -483,6 +490,7 @@ fn produce_wrong_arguments() {
                         cname: Some("video-1".to_string()),
                         ..RtcpParameters::default()
                     };
+
                     parameters
                 }))
                 .await;
@@ -505,6 +513,7 @@ fn produce_unsupported_codecs() {
             transport_1
                 .produce(ProducerOptions::new(MediaKind::Audio, {
                     let mut parameters = RtpParameters::default();
+
                     parameters.codecs = vec![RtpCodecParameters::Audio {
                         mime_type: MimeTypeAudio::Isac,
                         payload_type: 108,
@@ -522,6 +531,7 @@ fn produce_unsupported_codecs() {
                         cname: Some("audio".to_string()),
                         ..RtcpParameters::default()
                     };
+
                     parameters
                 }))
                 .await,
@@ -533,6 +543,7 @@ fn produce_unsupported_codecs() {
             let produce_result = transport_1
                 .produce(ProducerOptions::new(MediaKind::Video, {
                     let mut parameters = RtpParameters::default();
+
                     parameters.codecs = vec![
                         RtpCodecParameters::Video {
                             mime_type: MimeTypeVideo::H264,
@@ -560,6 +571,7 @@ fn produce_unsupported_codecs() {
                         rtx: Some(RtpEncodingParametersRtx { ssrc: 6667 }),
                         ..RtpEncodingParameters::default()
                     }];
+
                     parameters
                 }))
                 .await;
@@ -586,6 +598,7 @@ fn produce_already_used_mid_ssrc() {
             let produce_result = transport_1
                 .produce(ProducerOptions::new(MediaKind::Audio, {
                     let mut parameters = RtpParameters::default();
+
                     parameters.mid = Some("AUDIO".to_string());
                     parameters.codecs = vec![RtpCodecParameters::Audio {
                         mime_type: MimeTypeAudio::Opus,
@@ -604,6 +617,7 @@ fn produce_already_used_mid_ssrc() {
                         cname: Some("audio-2".to_string()),
                         ..RtcpParameters::default()
                     };
+
                     parameters
                 }))
                 .await;
@@ -621,6 +635,7 @@ fn produce_already_used_mid_ssrc() {
             let produce_result = transport_2
                 .produce(ProducerOptions::new(MediaKind::Video, {
                     let mut parameters = RtpParameters::default();
+
                     parameters.mid = Some("VIDEO2".to_string());
                     parameters.codecs = vec![RtpCodecParameters::Video {
                         mime_type: MimeTypeVideo::Vp8,
@@ -634,6 +649,7 @@ fn produce_already_used_mid_ssrc() {
                         rtx: Some(RtpEncodingParametersRtx { ssrc: 6667 }),
                         ..RtpEncodingParameters::default()
                     }];
+
                     parameters
                 }))
                 .await;
@@ -651,6 +667,7 @@ fn produce_no_mid_single_encoding_without_rid_or_ssrc() {
         let produce_result = transport_1
             .produce(ProducerOptions::new(MediaKind::Audio, {
                 let mut parameters = RtpParameters::default();
+
                 parameters.codecs = vec![RtpCodecParameters::Audio {
                     mime_type: MimeTypeAudio::Opus,
                     payload_type: 111,
@@ -665,11 +682,127 @@ fn produce_no_mid_single_encoding_without_rid_or_ssrc() {
                     cname: Some("audio-2".to_string()),
                     ..RtcpParameters::default()
                 };
+
                 parameters
             }))
             .await;
 
         assert!(matches!(produce_result, Err(ProduceError::Request(_)),));
+    });
+}
+
+#[test]
+fn produce_single_encoding_no_temporal_is_simple() {
+    future::block_on(async move {
+        let (_worker, _router, transport_1, _transport_2) = init().await;
+
+        let producer = transport_1
+            .produce(ProducerOptions::new(
+                MediaKind::Video,
+                RtpParameters {
+                    mid: None,
+                    codecs: vec![RtpCodecParameters::Video {
+                        mime_type: MimeTypeVideo::Vp8,
+                        payload_type: 96,
+                        clock_rate: NonZeroU32::new(90000).unwrap(),
+                        parameters: RtpCodecParametersParameters::default(),
+                        rtcp_feedback: vec![RtcpFeedback::Nack, RtcpFeedback::NackPli],
+                    }],
+                    header_extensions: vec![],
+                    encodings: vec![RtpEncodingParameters {
+                        ssrc: Some(11111111),
+                        ..RtpEncodingParameters::default()
+                    }],
+                    rtcp: RtcpParameters {
+                        cname: Some("test".to_string()),
+                        ..RtcpParameters::default()
+                    },
+                    msid: None,
+                },
+            ))
+            .await
+            .expect("Failed to produce single-encoding no temporal video");
+
+        assert_eq!(producer.r#type(), ProducerType::Simple);
+    });
+}
+
+#[test]
+fn produce_single_encoding_temporal_is_svc() {
+    future::block_on(async move {
+        let (_worker, _router, transport_1, _transport_2) = init().await;
+
+        let producer = transport_1
+            .produce(ProducerOptions::new(
+                MediaKind::Video,
+                RtpParameters {
+                    mid: None,
+                    codecs: vec![RtpCodecParameters::Video {
+                        mime_type: MimeTypeVideo::Vp8,
+                        payload_type: 96,
+                        clock_rate: NonZeroU32::new(90000).unwrap(),
+                        parameters: RtpCodecParametersParameters::default(),
+                        rtcp_feedback: vec![RtcpFeedback::Nack, RtcpFeedback::NackPli],
+                    }],
+                    header_extensions: vec![],
+                    encodings: vec![RtpEncodingParameters {
+                        ssrc: Some(11111111),
+                        scalability_mode: "L1T3".parse().unwrap(),
+                        ..RtpEncodingParameters::default()
+                    }],
+                    rtcp: RtcpParameters {
+                        cname: Some("test".to_string()),
+                        ..RtcpParameters::default()
+                    },
+                    msid: None,
+                },
+            ))
+            .await
+            .expect("Failed to produce single-encoding temporal video");
+
+        assert_eq!(producer.r#type(), ProducerType::Svc);
+    });
+}
+
+#[test]
+fn produce_multiple_encodings_is_simulcast() {
+    future::block_on(async move {
+        let (_worker, _router, transport_1, _transport_2) = init().await;
+
+        let producer = transport_1
+            .produce(ProducerOptions::new(
+                MediaKind::Video,
+                RtpParameters {
+                    mid: None,
+                    codecs: vec![RtpCodecParameters::Video {
+                        mime_type: MimeTypeVideo::Vp8,
+                        payload_type: 96,
+                        clock_rate: NonZeroU32::new(90000).unwrap(),
+                        parameters: RtpCodecParametersParameters::default(),
+                        rtcp_feedback: vec![RtcpFeedback::Nack, RtcpFeedback::NackPli],
+                    }],
+                    header_extensions: vec![],
+                    encodings: vec![
+                        RtpEncodingParameters {
+                            ssrc: Some(11111111),
+                            ..RtpEncodingParameters::default()
+                        },
+                        RtpEncodingParameters {
+                            ssrc: Some(22222222),
+                            ..RtpEncodingParameters::default()
+                        },
+                    ],
+                    rtcp: RtcpParameters {
+                        cname: Some("test".to_string()),
+                        ..RtcpParameters::default()
+                    },
+                    msid: None,
+                },
+            ))
+            .await
+            .expect("Failed to produce multiple-encoding video");
+
+        assert_eq!(producer.r#type(), ProducerType::Simulcast);
     });
 }
 
@@ -745,7 +878,7 @@ fn dump_succeeds() {
                         rtx: Some(RtpEncodingParametersRtx { ssrc: 22222223 }),
                         dtx: None,
                         scalability_mode: "L1T3".parse().unwrap(),
-                        max_bitrate: None
+                        max_bitrate: Some(2000000)
                     },
                     RtpEncodingParameters {
                         ssrc: Some(22222224),
@@ -776,8 +909,89 @@ fn dump_succeeds() {
                     },
                 ],
             );
+            // These encodings have no rid, so it must be absent in rtp_mapping.
+            assert_eq!(
+                dump.rtp_mapping
+                    .encodings
+                    .iter()
+                    .map(|encoding| (encoding.rid.clone(), encoding.ssrc))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (None, Some(22222222)),
+                    (None, Some(22222224)),
+                    (None, Some(22222226)),
+                    (None, Some(22222228)),
+                ],
+            );
             assert_eq!(dump.r#type, ProducerType::Simulcast);
         }
+    });
+}
+
+#[test]
+fn dump_exposes_rid_in_rtp_mapping_encodings() {
+    future::block_on(async move {
+        let (_worker, _router, transport_1, _transport_2) = init().await;
+
+        let video_producer = transport_1
+            .produce(ProducerOptions::new(
+                MediaKind::Video,
+                RtpParameters {
+                    mid: Some("VIDEO".to_string()),
+                    codecs: vec![RtpCodecParameters::Video {
+                        mime_type: MimeTypeVideo::Vp8,
+                        payload_type: 96,
+                        clock_rate: NonZeroU32::new(90000).unwrap(),
+                        parameters: RtpCodecParametersParameters::default(),
+                        rtcp_feedback: vec![],
+                    }],
+                    header_extensions: vec![RtpHeaderExtensionParameters {
+                        uri: RtpHeaderExtensionUri::RtpStreamId,
+                        id: 11,
+                        encrypt: false,
+                    }],
+                    encodings: vec![
+                        RtpEncodingParameters {
+                            rid: Some("r0".to_string()),
+                            ..RtpEncodingParameters::default()
+                        },
+                        RtpEncodingParameters {
+                            rid: Some("r1".to_string()),
+                            ..RtpEncodingParameters::default()
+                        },
+                        RtpEncodingParameters {
+                            rid: Some("r2".to_string()),
+                            ..RtpEncodingParameters::default()
+                        },
+                    ],
+                    rtcp: RtcpParameters {
+                        cname: Some("video-rid".to_string()),
+                        ..RtcpParameters::default()
+                    },
+                    msid: None,
+                },
+            ))
+            .await
+            .expect("Failed to produce video");
+
+        let dump = video_producer
+            .dump()
+            .await
+            .expect("Failed to dump video producer");
+
+        assert_eq!(dump.r#type, ProducerType::Simulcast);
+        assert_eq!(
+            dump.rtp_mapping
+                .encodings
+                .iter()
+                .map(|encoding| (encoding.rid.clone(), encoding.ssrc))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some("r0".to_string()), None),
+                (Some("r1".to_string()), None),
+                (Some("r2".to_string()), None),
+            ],
+        );
     });
 }
 

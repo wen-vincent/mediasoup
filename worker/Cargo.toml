@@ -1,17 +1,22 @@
 [package]
 name = "mediasoup-sys"
-version = "0.9.1"
+version = "0.24.1"
 description = "FFI bindings to C++ libmediasoup-worker"
-authors = ["Nazar Mokrynskyi <nazar@mokrynskyi.com>"]
+authors = [
+    "Nazar Mokrynskyi <nazar@mokrynskyi.com>",
+    "José Luis Millán <jmillan@aliax.net>",
+    "Iñaki Baz Castillo <ibc@aliax.net>"
+]
 edition = "2021"
 license = "ISC"
 documentation = "https://docs.rs/mediasoup-sys"
-repository = "https://github.com/versatica/mediasoup/tree/v3/worker"
+repository = "https://github.com/versatica/mediasoup"
 include = [
-    "/deps/libwebrtc",
     "/fbs",
     "/fuzzer/include",
     "/fuzzer/src",
+    "/mocks/include",
+    "/mocks/src",
     "/include",
     "/scripts",
     "!/scripts/node_modules",

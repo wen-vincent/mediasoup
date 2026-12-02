@@ -2,19 +2,20 @@ import * as os from 'node:os';
 import { pickPort } from 'pick-port';
 import * as mediasoup from '../';
 import { enhancedOnce } from '../enhancedEvents';
-import { WorkerEvents, PlainTransportEvents } from '../types';
+import type { WorkerEvents, PlainTransportEvents } from '../types';
+import { WorkerClosedError, NotFoundError } from '../errors';
 import * as utils from '../utils';
 
 const IS_WINDOWS = os.platform() === 'win32';
 
 type TestContext = {
-	mediaCodecs: mediasoup.types.RtpCodecCapability[];
+	mediaCodecs: mediasoup.types.RouterRtpCodecCapability[];
 	worker?: mediasoup.types.Worker;
 	router?: mediasoup.types.Router;
 };
 
 const ctx: TestContext = {
-	mediaCodecs: utils.deepFreeze<mediasoup.types.RtpCodecCapability[]>([
+	mediaCodecs: utils.deepFreeze<mediasoup.types.RouterRtpCodecCapability[]>([
 		{
 			kind: 'audio',
 			mimeType: 'audio/opus',
@@ -91,6 +92,7 @@ test('router.createPlainTransport() succeeds', async () => {
 	expect(onObserverNewTransport).toHaveBeenCalledWith(plainTransport2);
 	expect(typeof plainTransport2.id).toBe('string');
 	expect(plainTransport2.closed).toBe(false);
+	expect(plainTransport2.type).toBe('plain');
 	expect(plainTransport2.appData).toEqual({ foo: 'bar' });
 	expect(typeof plainTransport2.tuple).toBe('object');
 	// @deprecated Use tuple.localAddress instead.
@@ -101,17 +103,20 @@ test('router.createPlainTransport() succeeds', async () => {
 	expect(plainTransport2.rtcpTuple).toBeUndefined();
 	expect(plainTransport2.sctpParameters).toMatchObject({
 		port: 5000,
-		OS: 1024,
-		MIS: 1024,
-		maxMessageSize: 262144,
+		maxSendMessageSize: 262144,
+		maxReceiveMessageSize: 262144,
+		sendBufferSize: 2000000,
+		perStreamSendQueueLimit: 2000000,
+		maxReceiverWindowBufferSize: 5242880,
+		isDataChannel: false,
 	});
 	expect(plainTransport2.sctpState).toBe('new');
+	expect(plainTransport2.sctpNegotiatedCapabilities).toBeUndefined();
 	expect(plainTransport2.srtpParameters).toBeUndefined();
 
 	const dump1 = await plainTransport2.dump();
 
 	expect(dump1.id).toBe(plainTransport2.id);
-	expect(dump1.direct).toBe(false);
 	expect(dump1.producerIds).toEqual([]);
 	expect(dump1.consumerIds).toEqual([]);
 	expect(dump1.tuple).toEqual(plainTransport2.tuple);
@@ -162,11 +167,11 @@ test('router.createPlainTransport() succeeds', async () => {
 	expect(transport2.rtcpTuple?.protocol).toBe('udp');
 	expect(transport2.sctpParameters).toBeUndefined();
 	expect(transport2.sctpState).toBeUndefined();
+	expect(transport2.sctpNegotiatedCapabilities).toBeUndefined();
 
 	const dump2 = await transport2.dump();
 
 	expect(dump2.id).toBe(transport2.id);
-	expect(dump2.direct).toBe(false);
 	expect(dump2.tuple).toEqual(transport2.tuple);
 	expect(dump2.rtcpTuple).toEqual(transport2.rtcpTuple);
 	expect(dump2.sctpState).toBeUndefined();
@@ -196,7 +201,7 @@ test('router.createPlainTransport() with wrong arguments rejects with TypeError'
 	).rejects.toThrow(TypeError);
 
 	await expect(
-		ctx.router!.createPipeTransport({
+		ctx.router!.createPlainTransport({
 			listenInfo: { protocol: 'tcp', ip: '127.0.0.1' },
 		})
 	).rejects.toThrow(TypeError);
@@ -206,6 +211,15 @@ test('router.createPlainTransport() with wrong arguments rejects with TypeError'
 			listenInfo: { protocol: 'udp', ip: '127.0.0.1' },
 			// @ts-expect-error --- Testing purposes.
 			appData: 'NOT-AN-OBJECT',
+		})
+	).rejects.toThrow(TypeError);
+
+	// SCTP receiver window buffer size below the minimum (65536).
+	await expect(
+		ctx.router!.createPlainTransport({
+			listenInfo: { protocol: 'udp', ip: '127.0.0.1' },
+			enableSctp: true,
+			sctpMaxReceiverWindowBufferSize: 65535,
 		})
 	).rejects.toThrow(TypeError);
 }, 2000);
@@ -322,6 +336,47 @@ test('router.createPlainTransport() with enableSrtp succeeds', async () => {
 	expect(plainTransport.srtpParameters?.keyBase64.length).toBe(60);
 }, 2000);
 
+test('plainTransport.connect() with srtpParameters and comedia enabled succeeds', async () => {
+	// In comedia mode the remote endpoint is not known until the first packet is
+	// received, so the worker's connect response carries no tuple. `connect()`
+	// (called with just `srtpParameters`, as documented for comedia + SRTP) must
+	// still succeed.
+	const plainTransport = await ctx.router!.createPlainTransport({
+		listenInfo: { protocol: 'udp', ip: '127.0.0.1' },
+		enableSrtp: true,
+		comedia: true,
+	});
+
+	// Default cryptoSuite: 'AES_CM_128_HMAC_SHA1_80'.
+	expect(plainTransport.srtpParameters?.cryptoSuite).toBe(
+		'AES_CM_128_HMAC_SHA1_80'
+	);
+	expect(plainTransport.srtpParameters?.keyBase64.length).toBe(40);
+
+	// The tuple only carries local information until comedia latches a remote.
+	expect(plainTransport.tuple.localAddress).toBe('127.0.0.1');
+	expect(plainTransport.tuple.protocol).toBe('udp');
+	expect(plainTransport.tuple.remoteIp).toBeUndefined();
+
+	// Valid srtpParameters. And no need for ip and port since comedia is enabled.
+	await expect(
+		plainTransport.connect({
+			srtpParameters: {
+				cryptoSuite: 'AEAD_AES_256_GCM',
+				keyBase64:
+					'YTdjcDBvY2JoMGY5YXNlNDc0eDJsdGgwaWRvNnJsamRrdG16aWVpZHphdHo=',
+			},
+		})
+	).resolves.toBeUndefined();
+
+	// The remote SRTP crypto suite has been applied.
+	expect(plainTransport.srtpParameters?.cryptoSuite).toBe('AEAD_AES_256_GCM');
+	expect(plainTransport.srtpParameters?.keyBase64.length).toBe(60);
+
+	// The tuple is still local only. Comedia will latch the remote later.
+	expect(plainTransport.tuple.remoteIp).toBeUndefined();
+}, 2000);
+
 test('router.createPlainTransport() with non bindable IP rejects with Error', async () => {
 	await expect(
 		ctx.router!.createPlainTransport({ listenIp: '8.8.8.8' })
@@ -402,30 +457,30 @@ test('plainTransport.getStats() succeeds', async () => {
 
 	expect(Array.isArray(stats)).toBe(true);
 	expect(stats.length).toBe(1);
-	expect(stats[0].type).toBe('plain-rtp-transport');
-	expect(stats[0].transportId).toBe(plainTransport.id);
-	expect(typeof stats[0].timestamp).toBe('number');
-	expect(stats[0].bytesReceived).toBe(0);
-	expect(stats[0].recvBitrate).toBe(0);
-	expect(stats[0].bytesSent).toBe(0);
-	expect(stats[0].sendBitrate).toBe(0);
-	expect(stats[0].rtpBytesReceived).toBe(0);
-	expect(stats[0].rtpRecvBitrate).toBe(0);
-	expect(stats[0].rtpBytesSent).toBe(0);
-	expect(stats[0].rtpSendBitrate).toBe(0);
-	expect(stats[0].rtxBytesReceived).toBe(0);
-	expect(stats[0].rtxRecvBitrate).toBe(0);
-	expect(stats[0].rtxBytesSent).toBe(0);
-	expect(stats[0].rtxSendBitrate).toBe(0);
-	expect(stats[0].probationBytesSent).toBe(0);
-	expect(stats[0].probationSendBitrate).toBe(0);
-	expect(typeof stats[0].tuple).toBe('object');
+	expect(stats[0]!.type).toBe('plain-rtp-transport');
+	expect(stats[0]!.transportId).toBe(plainTransport.id);
+	expect(typeof stats[0]!.timestamp).toBe('number');
+	expect(stats[0]!.bytesReceived).toBe(0);
+	expect(stats[0]!.recvBitrate).toBe(0);
+	expect(stats[0]!.bytesSent).toBe(0);
+	expect(stats[0]!.sendBitrate).toBe(0);
+	expect(stats[0]!.rtpBytesReceived).toBe(0);
+	expect(stats[0]!.rtpRecvBitrate).toBe(0);
+	expect(stats[0]!.rtpBytesSent).toBe(0);
+	expect(stats[0]!.rtpSendBitrate).toBe(0);
+	expect(stats[0]!.rtxBytesReceived).toBe(0);
+	expect(stats[0]!.rtxRecvBitrate).toBe(0);
+	expect(stats[0]!.rtxBytesSent).toBe(0);
+	expect(stats[0]!.rtxSendBitrate).toBe(0);
+	expect(stats[0]!.probationBytesSent).toBe(0);
+	expect(stats[0]!.probationSendBitrate).toBe(0);
+	expect(typeof stats[0]!.tuple).toBe('object');
 	// @deprecated Use tuple.localAddress instead.
-	expect(stats[0].tuple.localIp).toBe('127.0.0.1');
-	expect(stats[0].tuple.localAddress).toBe('127.0.0.1');
-	expect(typeof stats[0].tuple.localPort).toBe('number');
-	expect(stats[0].tuple.protocol).toBe('udp');
-	expect(stats[0].rtcpTuple).toBeUndefined();
+	expect(stats[0]!.tuple.localIp).toBe('127.0.0.1');
+	expect(stats[0]!.tuple.localAddress).toBe('127.0.0.1');
+	expect(typeof stats[0]!.tuple.localPort).toBe('number');
+	expect(stats[0]!.tuple.protocol).toBe('udp');
+	expect(stats[0]!.rtcpTuple).toBeUndefined();
 }, 2000);
 
 test('plainTransport.connect() succeeds', async () => {
@@ -497,6 +552,95 @@ test('plainTransport.connect() with wrong arguments rejects with TypeError', asy
 	).rejects.toThrow(TypeError);
 }, 2000);
 
+test('plainTransport with enableBwe false removes BWE stuff from RTP parameters', async () => {
+	const router = await ctx.worker!.createRouter({
+		mediaCodecs: [
+			{
+				kind: 'video',
+				mimeType: 'video/VP8',
+				clockRate: 90000,
+			},
+		],
+	});
+
+	const plainTransport = await router.createPlainTransport({
+		listenInfo: { protocol: 'udp', ip: '127.0.0.1' },
+		enableBwe: false,
+	});
+
+	const producer = await plainTransport.produce({
+		kind: 'video',
+		rtpParameters: {
+			mid: 'VIDEO',
+			codecs: [
+				{
+					mimeType: 'video/VP8',
+					payloadType: 112,
+					clockRate: 90000,
+					rtcpFeedback: [
+						{ type: 'nack', parameter: 'pli' },
+						{ type: 'goog-remb' },
+						{ type: 'transport-cc' },
+					],
+				},
+			],
+			headerExtensions: [
+				{
+					uri: 'http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time',
+					id: 4,
+				},
+				{
+					uri: 'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01',
+					id: 5,
+				},
+				{
+					uri: 'urn:3gpp:video-orientation',
+					id: 13,
+				},
+			],
+			encodings: [{ ssrc: 22222222 }],
+			rtcp: { cname: 'video-1' },
+		},
+	});
+
+	expect(producer.rtpParameters.headerExtensions).toEqual([
+		{
+			uri: 'urn:3gpp:video-orientation',
+			id: 13,
+			encrypt: false,
+			parameters: {},
+		},
+	]);
+	expect(producer.rtpParameters.codecs[0]!.rtcpFeedback).toEqual([
+		{ type: 'nack', parameter: 'pli' },
+	]);
+
+	// Consume with the full Router RTP capabilities, which do include the BWE
+	// header extensions and RTCP feedback.
+	const consumer = await plainTransport.consume({
+		producerId: producer.id,
+		rtpCapabilities: router.rtpCapabilities,
+	});
+
+	expect(
+		consumer.rtpParameters.headerExtensions!.map(ext => ext.uri)
+	).not.toContain('http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time');
+	expect(
+		consumer.rtpParameters.headerExtensions!.map(ext => ext.uri)
+	).not.toContain(
+		'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01'
+	);
+
+	for (const codec of consumer.rtpParameters.codecs) {
+		expect(codec.rtcpFeedback!.map(fb => fb.type)).not.toContain('goog-remb');
+		expect(codec.rtcpFeedback!.map(fb => fb.type)).not.toContain(
+			'transport-cc'
+		);
+	}
+
+	router.close();
+}, 2000);
+
 test('PlainTransport methods reject if closed', async () => {
 	const plainTransport = await ctx.router!.createPlainTransport({
 		listenIp: '127.0.0.1',
@@ -510,11 +654,11 @@ test('PlainTransport methods reject if closed', async () => {
 	expect(onObserverClose).toHaveBeenCalledTimes(1);
 	expect(plainTransport.closed).toBe(true);
 
-	await expect(plainTransport.dump()).rejects.toThrow(Error);
+	await expect(plainTransport.dump()).rejects.toThrow(NotFoundError);
 
-	await expect(plainTransport.getStats()).rejects.toThrow(Error);
+	await expect(plainTransport.getStats()).rejects.toThrow(NotFoundError);
 
-	await expect(plainTransport.connect({})).rejects.toThrow(Error);
+	await expect(plainTransport.connect({})).rejects.toThrow(NotFoundError);
 }, 2000);
 
 test('router.createPlainTransport() with fixed port succeeds', async () => {
@@ -549,6 +693,8 @@ test('PlainTransport emits "routerclose" if Router is closed', async () => {
 
 	expect(onObserverClose).toHaveBeenCalledTimes(1);
 	expect(plainTransport.closed).toBe(true);
+
+	await expect(plainTransport.dump()).rejects.toThrow(NotFoundError);
 }, 2000);
 
 test('PlainTransport emits "routerclose" if Worker is closed', async () => {
@@ -570,4 +716,6 @@ test('PlainTransport emits "routerclose" if Worker is closed', async () => {
 
 	expect(onObserverClose).toHaveBeenCalledTimes(1);
 	expect(plainTransport.closed).toBe(true);
+
+	await expect(plainTransport.dump()).rejects.toThrow(WorkerClosedError);
 }, 2000);

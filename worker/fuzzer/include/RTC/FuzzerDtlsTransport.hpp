@@ -3,37 +3,33 @@
 
 #include "common.hpp"
 #include "RTC/DtlsTransport.hpp"
+#include <string>
 
-namespace Fuzzer
+namespace FuzzerRtcDtlsTransport
 {
-	namespace RTC
+	class DtlsTransportListener : public RTC::DtlsTransport::Listener
 	{
-		namespace DtlsTransport
-		{
-			class DtlsTransportListener : public ::RTC::DtlsTransport::Listener
-			{
-				/* Pure virtual methods inherited from RTC::DtlsTransport::Listener. */
-			public:
-				void OnDtlsTransportConnecting(const ::RTC::DtlsTransport* dtlsTransport) override;
-				void OnDtlsTransportConnected(
-				  const ::RTC::DtlsTransport* dtlsTransport,
-				  ::RTC::SrtpSession::CryptoSuite srtpCryptoSuite,
-				  uint8_t* srtpLocalKey,
-				  size_t srtpLocalKeyLen,
-				  uint8_t* srtpRemoteKey,
-				  size_t srtpRemoteKeyLen,
-				  std::string& remoteCert) override;
-				void OnDtlsTransportFailed(const ::RTC::DtlsTransport* dtlsTransport) override;
-				void OnDtlsTransportClosed(const ::RTC::DtlsTransport* dtlsTransport) override;
-				void OnDtlsTransportSendData(
-				  const ::RTC::DtlsTransport* dtlsTransport, const uint8_t* data, size_t len) override;
-				void OnDtlsTransportApplicationDataReceived(
-				  const ::RTC::DtlsTransport* dtlsTransport, const uint8_t* data, size_t len) override;
-			};
+	public:
+		// Pure virtual methods inherited from RTC::DtlsTransport::Listener.
 
-			void Fuzz(const uint8_t* data, size_t len);
-		} // namespace DtlsTransport
-	}   // namespace RTC
-} // namespace Fuzzer
+		void OnDtlsTransportConnecting(RTC::DtlsTransport* dtlsTransport) override;
+		void OnDtlsTransportConnected(
+		  RTC::DtlsTransport* dtlsTransport,
+		  RTC::SrtpSession::CryptoSuite srtpCryptoSuite,
+		  const uint8_t* srtpLocalKey,
+		  size_t srtpLocalKeyLen,
+		  const uint8_t* srtpRemoteKey,
+		  size_t srtpRemoteKeyLen,
+		  const std::string& remoteCert) override;
+		void OnDtlsTransportFailed(RTC::DtlsTransport* dtlsTransport) override;
+		void OnDtlsTransportClosed(RTC::DtlsTransport* dtlsTransport) override;
+		void OnDtlsTransportSendData(
+		  RTC::DtlsTransport* dtlsTransport, const uint8_t* data, size_t len) override;
+		void OnDtlsTransportApplicationDataReceived(
+		  RTC::DtlsTransport* dtlsTransport, const uint8_t* data, size_t len, int64_t receivedAtUs) override;
+	};
+
+	void Fuzz(const uint8_t* data, size_t len);
+} // namespace FuzzerRtcDtlsTransport
 
 #endif

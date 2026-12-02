@@ -2,11 +2,13 @@
 #define MS_RTC_DATA_PRODUCER_HPP
 
 #include "common.hpp"
-#include "Channel/ChannelRequest.hpp"
-#include "Channel/ChannelSocket.hpp"
-#include "RTC/RTCP/Packet.hpp"
-#include "RTC/SctpDictionaries.hpp"
-#include "RTC/Shared.hpp"
+#include "channel/ChannelRequest.hpp"
+#include "channel/ChannelSocket.hpp"
+#include "RTC/SCTP/public/Message.hpp"
+#include "RTC/SCTP/sctpDictionaries.hpp"
+#include "SharedInterface.hpp"
+#include <FBS/dataProducer.h>
+#include <FBS/transport.h>
 #include <string>
 #include <vector>
 
@@ -22,15 +24,17 @@ namespace RTC
 			virtual ~Listener() = default;
 
 		public:
-			virtual void OnDataProducerReceiveData(RTC::DataProducer* producer, size_t len) = 0;
+			virtual void OnDataProducerReceiveData(RTC::DataProducer* dataProducer, size_t len) = 0;
+
 			virtual void OnDataProducerMessageReceived(
 			  RTC::DataProducer* dataProducer,
-			  const uint8_t* msg,
-			  size_t len,
-			  uint32_t ppid,
-			  std::vector<uint16_t>& subchannels,
-			  std::optional<uint16_t> requiredSubchannel)                       = 0;
-			virtual void OnDataProducerPaused(RTC::DataProducer* dataProducer)  = 0;
+			  RTC::SCTP::Message message,
+			  const std::vector<uint16_t>& subchannels,
+			  std::optional<uint16_t> requiredSubchannel,
+			  std::optional<uint16_t> ignoredSubchannel) = 0;
+
+			virtual void OnDataProducerPaused(RTC::DataProducer* dataProducer) = 0;
+
 			virtual void OnDataProducerResumed(RTC::DataProducer* dataProducer) = 0;
 		};
 
@@ -43,43 +47,50 @@ namespace RTC
 
 	public:
 		DataProducer(
-		  RTC::Shared* shared,
+		  SharedInterface* shared,
 		  const std::string& id,
 		  size_t maxMessageSize,
 		  RTC::DataProducer::Listener* listener,
 		  const FBS::Transport::ProduceDataRequest* data);
+
 		~DataProducer() override;
 
 	public:
 		flatbuffers::Offset<FBS::DataProducer::DumpResponse> FillBuffer(
 		  flatbuffers::FlatBufferBuilder& builder) const;
+
 		flatbuffers::Offset<FBS::DataProducer::GetStatsResponse> FillBufferStats(
 		  flatbuffers::FlatBufferBuilder& builder) const;
+
 		Type GetType() const
 		{
 			return this->type;
 		}
-		const RTC::SctpStreamParameters& GetSctpStreamParameters() const
+
+		const RTC::SCTP::SctpStreamParameters& GetSctpStreamParameters() const
 		{
 			return this->sctpStreamParameters;
 		}
+
 		bool IsPaused() const
 		{
 			return this->paused;
 		}
-		void ReceiveMessage(
-		  const uint8_t* msg,
-		  size_t len,
-		  uint32_t ppid,
-		  std::vector<uint16_t>& subchannels,
-		  std::optional<uint16_t> requiredSubchannel);
 
-		/* Methods inherited from Channel::ChannelSocket::RequestHandler. */
+		void ReceiveMessage(
+		  RTC::SCTP::Message message,
+		  const std::vector<uint16_t>& subchannels,
+		  std::optional<uint16_t> requiredSubchannel,
+		  std::optional<uint16_t> ignoredSubchannel);
+
 	public:
+		// Methods inherited from Channel::ChannelSocket::RequestHandler.
+
 		void HandleRequest(Channel::ChannelRequest* request) override;
 
-		/* Methods inherited from Channel::ChannelSocket::NotificationHandler. */
 	public:
+		// Methods inherited from Channel::ChannelSocket::NotificationHandler.
+
 		void HandleNotification(Channel::ChannelNotification* notification) override;
 
 	public:
@@ -88,17 +99,17 @@ namespace RTC
 
 	private:
 		// Passed by argument.
-		RTC::Shared* shared{ nullptr };
-		size_t maxMessageSize{ 0u };
-		RTC::DataProducer::Listener* listener{ nullptr };
+		SharedInterface* const shared;
+		const size_t maxMessageSize;
+		RTC::DataProducer::Listener* const listener;
 		// Others.
 		Type type;
-		RTC::SctpStreamParameters sctpStreamParameters;
-		std::string label;
-		std::string protocol;
-		bool paused{ false };
-		size_t messagesReceived{ 0u };
-		size_t bytesReceived{ 0u };
+		RTC::SCTP::SctpStreamParameters sctpStreamParameters;
+		const std::string label;
+		const std::string protocol;
+		bool paused;
+		size_t messagesReceived{ 0 };
+		size_t bytesReceived{ 0 };
 	};
 } // namespace RTC
 

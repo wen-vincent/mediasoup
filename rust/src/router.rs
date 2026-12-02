@@ -28,7 +28,6 @@ use crate::data_consumer::{DataConsumer, DataConsumerId, DataConsumerOptions};
 use crate::data_producer::{
     DataProducer, DataProducerId, DataProducerOptions, NonClosingDataProducer, WeakDataProducer,
 };
-use crate::data_structures::{AppData, ListenInfo, Protocol};
 use crate::direct_transport::{DirectTransport, DirectTransportOptions};
 use crate::messages::{
     RouterCloseRequest, RouterCreateActiveSpeakerObserverData,
@@ -46,8 +45,6 @@ use crate::pipe_transport::{
 use crate::plain_transport::{PlainTransport, PlainTransportOptions};
 use crate::producer::{PipedProducer, Producer, ProducerId, ProducerOptions, WeakProducer};
 use crate::rtp_observer::{RtpObserver, RtpObserverId};
-use crate::rtp_parameters::{RtpCapabilities, RtpCapabilitiesFinalized, RtpCodecCapability};
-use crate::sctp_parameters::NumSctpStreams;
 use crate::transport::{
     ConsumeDataError, ConsumeError, ProduceDataError, ProduceError, Transport, TransportGeneric,
     TransportId,
@@ -61,12 +58,18 @@ use event_listener_primitives::{Bag, BagOnce, HandlerId};
 use futures_lite::future;
 use hash_hasher::{HashedMap, HashedSet};
 use log::{debug, error};
+use mediasoup_types::data_structures::{AppData, ListenInfo, Protocol};
+use mediasoup_types::rtp_parameters::{
+    RtpCapabilities, RtpCapabilitiesFinalized, RtpCodecCapability,
+};
+use mediasoup_types::sctp_parameters::SctpZeroChecksum;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex as SyncMutex;
 use std::sync::{Arc, Weak};
 use thiserror::Error;
 
@@ -116,6 +119,13 @@ impl Default for RouterOptions {
 pub struct PipeToRouterOptions {
     /// Target Router instance.
     pub router: Router,
+    /// Whether the `id` of the returned Producer or DataProducer should be the
+    /// same than the `id` of the original Producer or DataProducer. Default true.
+    ///
+    /// # Note
+    /// If set to true, then the origin router and target router cannot be in the
+    /// same worker.
+    pub keep_id: bool,
     /// IP used in the PipeTransport pair.
     ///
     /// Default `{ protocol: 'udp', ip: '127.0.0.1' }`.
@@ -124,8 +134,34 @@ pub struct PipeToRouterOptions {
     ///
     /// Default `true`.
     pub enable_sctp: bool,
-    /// SCTP streams number.
-    pub num_sctp_streams: NumSctpStreams,
+    /// Maximum allowed size for SCTP messages sent by DataConsumers (in bytes).
+    /// Default 262_144.
+    pub max_send_message_size: u32,
+    /// Maximum allowed size for SCTP messages received by DataProducers (in bytes).
+    /// Default 262_144.
+    pub max_receive_message_size: u32,
+    /// Maximum SCTP send buffer used by DataConsumers (in bytes).
+    /// Default 2_000_000.
+    pub sctp_send_buffer_size: u32,
+    /// Per stream send queue size limit. Similar to `sctp_send_buffer_size`, but
+    /// limiting the size of individual streams.
+    /// Default 2_000_000.
+    pub sctp_per_stream_send_queue_limit: u32,
+    /// Maximum received window buffer size (in bytes). This should be a bit larger
+    /// than the largest sized message you want to be able to receive.
+    /// Default 5_242_880. Minimum 65_536.
+    pub sctp_max_receiver_window_buffer_size: u32,
+    /// SCTP default stream buffered amount low threshold (in bytes). When the
+    /// buffered amount of a DataConsumer stream drops to or below this value, the
+    /// buffered amount low event is emitted. It can be overridden per DataConsumer
+    /// via DataConsumer::set_buffered_amount_low_threshold().
+    /// Default 1024.
+    pub sctp_default_stream_buffered_amount_low_threshold: u32,
+    /// SCTP Zero Checksum (RFC 9653) alternate error detection method to announce.
+    ///
+    /// Default `SctpZeroChecksum::TrustedNetwork` (the PipeTransports listen on localhost by
+    /// default).
+    pub sctp_zero_checksum: SctpZeroChecksum,
     /// Enable RTX and NACK for RTP retransmission.
     ///
     /// Default `false`.
@@ -142,10 +178,12 @@ impl PipeToRouterOptions {
     pub fn new(router: Router) -> Self {
         Self {
             router,
+            keep_id: true,
             listen_info: ListenInfo {
                 protocol: Protocol::Udp,
                 ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 announced_address: None,
+                expose_internal_ip: false,
                 port: None,
                 port_range: None,
                 flags: None,
@@ -153,7 +191,13 @@ impl PipeToRouterOptions {
                 recv_buffer_size: None,
             },
             enable_sctp: true,
-            num_sctp_streams: NumSctpStreams::default(),
+            max_send_message_size: 262_144,
+            max_receive_message_size: 262_144,
+            sctp_send_buffer_size: 2_000_000,
+            sctp_per_stream_send_queue_limit: 2_000_000,
+            sctp_max_receiver_window_buffer_size: 5_242_880,
+            sctp_default_stream_buffered_amount_low_threshold: 1024,
+            sctp_zero_checksum: SctpZeroChecksum::TrustedNetwork,
             enable_rtx: false,
             enable_srtp: false,
         }
@@ -271,6 +315,14 @@ impl From<ProduceDataError> for PipeDataProducerToRouterError {
     }
 }
 
+/// Error that caused [`Router::update_media_codecs`] to fail.
+#[derive(Debug, Error)]
+pub enum UpdateMediaCodecsError {
+    /// RTP capabilities generation error
+    #[error("RTP capabilities generation error: {0}")]
+    FailedRtpCapabilitiesGeneration(ortc::RtpCapabilitiesError),
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[doc(hidden)]
@@ -373,7 +425,7 @@ struct Handlers {
 struct Inner {
     id: RouterId,
     executor: Arc<Executor<'static>>,
-    rtp_capabilities: RtpCapabilitiesFinalized,
+    rtp_capabilities: SyncMutex<RtpCapabilitiesFinalized>,
     channel: Channel,
     handlers: Arc<Handlers>,
     app_data: AppData,
@@ -404,10 +456,17 @@ impl Inner {
             {
                 let channel = self.channel.clone();
                 let request = RouterCloseRequest { router_id: self.id };
+
                 self.executor
                     .spawn(async move {
-                        if let Err(error) = channel.request("", request).await {
-                            error!("router closing failed on drop: {}", error);
+                        match channel.request("", request).await {
+                            Err(RequestError::ChannelClosed) => {
+                                debug!("router closing failed on drop: Channel already closed");
+                            }
+                            Err(error) => {
+                                error!("router closing failed on drop: {}", error);
+                            }
+                            Ok(_) => {}
                         }
                     })
                     .detach();
@@ -477,7 +536,7 @@ impl Router {
         let inner = Arc::new(Inner {
             id,
             executor,
-            rtp_capabilities,
+            rtp_capabilities: SyncMutex::new(rtp_capabilities),
             channel,
             handlers,
             producers,
@@ -526,8 +585,8 @@ impl Router {
     /// * See also how to [filter these RTP capabilities](https://mediasoup.org/documentation/v3/tricks/#rtp-capabilities-filtering)
     ///   before using them into a client.
     #[must_use]
-    pub fn rtp_capabilities(&self) -> &RtpCapabilitiesFinalized {
-        &self.inner.rtp_capabilities
+    pub fn rtp_capabilities(&self) -> RtpCapabilitiesFinalized {
+        self.inner.rtp_capabilities.lock().unwrap().clone()
     }
 
     /// Dump Router.
@@ -610,6 +669,7 @@ impl Router {
     ///             protocol: Protocol::Udp,
     ///             ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
     ///             announced_address: Some("9.9.9.1".to_string()),
+    ///             expose_internal_ip: false,
     ///             port: None,
     ///             port_range: None,
     ///             flags: None,
@@ -667,6 +727,7 @@ impl Router {
             Arc::clone(&self.inner.executor),
             self.inner.channel.clone(),
             data,
+            webrtc_transport_options.enable_bwe,
             webrtc_transport_options.app_data,
             self.clone(),
             match webrtc_transport_options.listen {
@@ -699,6 +760,7 @@ impl Router {
     ///         protocol: Protocol::Udp,
     ///         ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
     ///         announced_address: Some("9.9.9.1".to_string()),
+    ///         expose_internal_ip: false,
     ///         port: None,
     ///         port_range: None,
     ///         flags: None,
@@ -766,6 +828,7 @@ impl Router {
     ///         protocol: Protocol::Udp,
     ///         ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
     ///         announced_address: Some("9.9.9.1".to_string()),
+    ///         expose_internal_ip: false,
     ///         port: None,
     ///         port_range: None,
     ///         flags: None,
@@ -805,6 +868,7 @@ impl Router {
             Arc::clone(&self.inner.executor),
             self.inner.channel.clone(),
             data,
+            plain_transport_options.enable_bwe,
             plain_transport_options.app_data,
             self.clone(),
         );
@@ -946,7 +1010,7 @@ impl Router {
     /// # Example
     /// ```rust
     /// use mediasoup::prelude::*;
-    /// use mediasoup::rtp_parameters::RtpCodecParameters;
+    /// use mediasoup_types::rtp_parameters::RtpCodecParameters;
     /// use std::net::{IpAddr, Ipv4Addr};
     /// use std::num::{NonZeroU32, NonZeroU8};
     ///
@@ -978,6 +1042,7 @@ impl Router {
     ///             protocol: Protocol::Udp,
     ///             ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
     ///             announced_address: Some("9.9.9.1".to_string()),
+    ///             expose_internal_ip: false,
     ///             port: None,
     ///             port_range: None,
     ///             flags: None,
@@ -1022,6 +1087,7 @@ impl Router {
     ///             protocol: Protocol::Udp,
     ///             ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
     ///             announced_address: Some("9.9.9.1".to_string()),
+    ///             expose_internal_ip: false,
     ///             port: None,
     ///             port_range: None,
     ///             flags: None,
@@ -1059,7 +1125,13 @@ impl Router {
     ) -> Result<PipeProducerToRouterPair, PipeProducerToRouterError> {
         debug!("pipe_producer_to_router()");
 
-        if pipe_to_router_options.router.id() == self.id() {
+        let PipeToRouterOptions {
+            ref router,
+            keep_id,
+            ..
+        } = pipe_to_router_options;
+
+        if keep_id && router.id() == self.id() {
             return Err(PipeProducerToRouterError::SameRouter);
         }
 
@@ -1092,7 +1164,12 @@ impl Router {
             .remote
             .produce({
                 let mut producer_options = ProducerOptions::new_pipe_transport(
-                    producer_id,
+                    // Generate a new id for the pipeProducer if requested.
+                    if keep_id {
+                        producer_id
+                    } else {
+                        ProducerId::new()
+                    },
                     pipe_consumer.kind(),
                     pipe_consumer.rtp_parameters().clone(),
                 );
@@ -1209,6 +1286,7 @@ impl Router {
     ///                 protocol: Protocol::Udp,
     ///                 ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
     ///                 announced_address: Some("9.9.9.1".to_string()),
+    ///                 expose_internal_ip: false,
     ///                 port: None,
     ///                 port_range: None,
     ///                 flags: None,
@@ -1242,6 +1320,7 @@ impl Router {
     ///                 protocol: Protocol::Udp,
     ///                 ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
     ///                 announced_address: Some("9.9.9.1".to_string()),
+    ///                 expose_internal_ip: false,
     ///                 port: None,
     ///                 port_range: None,
     ///                 flags: None,
@@ -1267,7 +1346,13 @@ impl Router {
     ) -> Result<PipeDataProducerToRouterPair, PipeDataProducerToRouterError> {
         debug!("pipe_data_producer_to_router()");
 
-        if pipe_to_router_options.router.id() == self.id() {
+        let PipeToRouterOptions {
+            ref router,
+            keep_id,
+            ..
+        } = pipe_to_router_options;
+
+        if keep_id && router.id() == self.id() {
             return Err(PipeDataProducerToRouterError::SameRouter);
         }
 
@@ -1299,7 +1384,12 @@ impl Router {
             .remote
             .produce_data({
                 let mut producer_options = DataProducerOptions::new_pipe_transport(
-                    data_producer_id,
+                    // Generate a new id for the pipeDataProducer if requested.
+                    if keep_id {
+                        data_producer_id
+                    } else {
+                        DataProducerId::new()
+                    },
                     // We've created `DataConsumer` with SCTP above, so this should never panic
                     pipe_data_consumer.sctp_stream_parameters().unwrap(),
                 );
@@ -1387,6 +1477,23 @@ impl Router {
         }
     }
 
+    /// Update the Router media codecs. Once called, the return value of
+    /// router.rtp_capabilities() changes.
+    pub fn update_media_codecs(
+        &mut self,
+        media_codecs: Vec<RtpCodecCapability>,
+    ) -> Result<(), UpdateMediaCodecsError> {
+        debug!("update_media_codecs()");
+
+        let rtp_capabilities = ortc::generate_router_rtp_capabilities(media_codecs)
+            .map_err(UpdateMediaCodecsError::FailedRtpCapabilitiesGeneration)?;
+
+        let mut locked = self.inner.rtp_capabilities.lock().unwrap();
+        *locked = rtp_capabilities;
+
+        Ok(())
+    }
+
     /// Callback is called when a new transport is created.
     pub fn on_new_transport<F: Fn(NewTransport<'_>) + Send + Sync + 'static>(
         &self,
@@ -1466,9 +1573,16 @@ impl Router {
     ) -> Result<PipeTransportPair, RequestError> {
         let PipeToRouterOptions {
             router,
+            keep_id: _,
             listen_info,
             enable_sctp,
-            num_sctp_streams,
+            max_send_message_size,
+            max_receive_message_size,
+            sctp_send_buffer_size,
+            sctp_per_stream_send_queue_limit,
+            sctp_max_receiver_window_buffer_size,
+            sctp_default_stream_buffered_amount_low_threshold,
+            sctp_zero_checksum,
             enable_rtx,
             enable_srtp,
         } = pipe_to_router_options;
@@ -1477,7 +1591,13 @@ impl Router {
 
         let transport_options = PipeTransportOptions {
             enable_sctp,
-            num_sctp_streams,
+            max_send_message_size,
+            max_receive_message_size,
+            sctp_send_buffer_size,
+            sctp_per_stream_send_queue_limit,
+            sctp_max_receiver_window_buffer_size,
+            sctp_default_stream_buffered_amount_low_threshold,
+            sctp_zero_checksum,
             enable_rtx,
             enable_srtp,
             app_data: AppData::default(),

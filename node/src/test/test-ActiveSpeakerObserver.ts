@@ -1,16 +1,17 @@
 import * as mediasoup from '../';
 import { enhancedOnce } from '../enhancedEvents';
-import { WorkerEvents, ActiveSpeakerObserverEvents } from '../types';
+import type { WorkerEvents, ActiveSpeakerObserverEvents } from '../types';
+import { WorkerClosedError, NotFoundError } from '../errors';
 import * as utils from '../utils';
 
 type TestContext = {
-	mediaCodecs: mediasoup.types.RtpCodecCapability[];
+	mediaCodecs: mediasoup.types.RouterRtpCodecCapability[];
 	worker?: mediasoup.types.Worker;
 	router?: mediasoup.types.Router;
 };
 
 const ctx: TestContext = {
-	mediaCodecs: utils.deepFreeze<mediasoup.types.RtpCodecCapability[]>([
+	mediaCodecs: utils.deepFreeze<mediasoup.types.RouterRtpCodecCapability[]>([
 		{
 			kind: 'audio',
 			mimeType: 'audio/opus',
@@ -48,6 +49,7 @@ test('router.createActiveSpeakerObserver() succeeds', async () => {
 	expect(onObserverNewRtpObserver).toHaveBeenCalledWith(activeSpeakerObserver);
 	expect(typeof activeSpeakerObserver.id).toBe('string');
 	expect(activeSpeakerObserver.closed).toBe(false);
+	expect(activeSpeakerObserver.type).toBe('activespeaker');
 	expect(activeSpeakerObserver.paused).toBe(false);
 	expect(activeSpeakerObserver.appData).toEqual({});
 
@@ -85,8 +87,8 @@ test('activeSpeakerObserver.pause() and resume() succeed', async () => {
 }, 2000);
 
 test('activeSpeakerObserver.close() succeeds', async () => {
-	const activeSpeakerObserver = await ctx.router!.createAudioLevelObserver({
-		maxEntries: 8,
+	const activeSpeakerObserver = await ctx.router!.createActiveSpeakerObserver({
+		interval: 500,
 	});
 
 	let dump = await ctx.router!.dump();
@@ -100,10 +102,12 @@ test('activeSpeakerObserver.close() succeeds', async () => {
 	dump = await ctx.router!.dump();
 
 	expect(dump.rtpObserverIds.length).toBe(0);
+
+	await expect(activeSpeakerObserver.pause()).rejects.toThrow(NotFoundError);
 }, 2000);
 
 test('ActiveSpeakerObserver emits "routerclose" if Router is closed', async () => {
-	const activeSpeakerObserver = await ctx.router!.createAudioLevelObserver();
+	const activeSpeakerObserver = await ctx.router!.createActiveSpeakerObserver();
 
 	const promise = enhancedOnce<ActiveSpeakerObserverEvents>(
 		activeSpeakerObserver,
@@ -114,10 +118,12 @@ test('ActiveSpeakerObserver emits "routerclose" if Router is closed', async () =
 	await promise;
 
 	expect(activeSpeakerObserver.closed).toBe(true);
+
+	await expect(activeSpeakerObserver.pause()).rejects.toThrow(NotFoundError);
 }, 2000);
 
 test('ActiveSpeakerObserver emits "routerclose" if Worker is closed', async () => {
-	const activeSpeakerObserver = await ctx.router!.createAudioLevelObserver();
+	const activeSpeakerObserver = await ctx.router!.createActiveSpeakerObserver();
 
 	const promise = enhancedOnce<ActiveSpeakerObserverEvents>(
 		activeSpeakerObserver,
@@ -128,4 +134,8 @@ test('ActiveSpeakerObserver emits "routerclose" if Worker is closed', async () =
 	await promise;
 
 	expect(activeSpeakerObserver.closed).toBe(true);
+
+	await expect(activeSpeakerObserver.pause()).rejects.toThrow(
+		WorkerClosedError
+	);
 }, 2000);

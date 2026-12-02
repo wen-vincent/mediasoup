@@ -2,17 +2,17 @@ use async_io::Timer;
 use futures_lite::future;
 use hash_hasher::{HashedMap, HashedSet};
 use mediasoup::data_producer::{DataProducerOptions, DataProducerType};
-use mediasoup::data_structures::{AppData, ListenInfo, Protocol};
 use mediasoup::plain_transport::{PlainTransport, PlainTransportOptions};
 use mediasoup::prelude::*;
 use mediasoup::router::{Router, RouterOptions};
-use mediasoup::sctp_parameters::SctpStreamParameters;
 use mediasoup::transport::ProduceDataError;
 use mediasoup::webrtc_transport::{
     WebRtcTransport, WebRtcTransportListenInfos, WebRtcTransportOptions,
 };
 use mediasoup::worker::{RequestError, Worker, WorkerSettings};
 use mediasoup::worker_manager::WorkerManager;
+use mediasoup_types::data_structures::{AppData, ListenInfo, Protocol};
+use mediasoup_types::sctp_parameters::SctpStreamParameters;
 use std::env;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -53,6 +53,7 @@ async fn init() -> (Worker, Router, WebRtcTransport, PlainTransport) {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: None,
+                    expose_internal_ip: false,
                     port: None,
                     port_range: None,
                     flags: None,
@@ -73,6 +74,7 @@ async fn init() -> (Worker, Router, WebRtcTransport, PlainTransport) {
                 protocol: Protocol::Udp,
                 ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 announced_address: None,
+                expose_internal_ip: false,
                 port: None,
                 port_range: None,
                 flags: None,
@@ -292,6 +294,84 @@ fn produce_data_used_stream_id_rejects() {
                 .produce_data(DataProducerOptions::new_sctp(
                     SctpStreamParameters::new_ordered(666),
                 ))
+                .await,
+            Err(ProduceDataError::Request(RequestError::Response { .. })),
+        ));
+    });
+}
+
+#[test]
+fn produce_data_with_max_retransmits_0_or_max_packet_life_time_0_succeeds() {
+    future::block_on(async move {
+        let (_worker, _router, transport1, _transport2) = init().await;
+
+        let data_producer1 = transport1
+            .produce_data(DataProducerOptions::new_sctp(
+                SctpStreamParameters::new_unordered_with_retransmits(888, 0),
+            ))
+            .await
+            .expect("Failed to produce data");
+
+        {
+            let sctp_stream_parameters = data_producer1.sctp_stream_parameters();
+            assert!(sctp_stream_parameters.is_some());
+            assert!(!sctp_stream_parameters.unwrap().ordered());
+            assert_eq!(sctp_stream_parameters.unwrap().max_packet_life_time(), None);
+            assert_eq!(sctp_stream_parameters.unwrap().max_retransmits(), Some(0));
+        }
+
+        let data_producer2 = transport1
+            .produce_data(DataProducerOptions::new_sctp(
+                SctpStreamParameters::new_unordered_with_life_time(999, 0),
+            ))
+            .await
+            .expect("Failed to produce data");
+
+        {
+            let sctp_stream_parameters = data_producer2.sctp_stream_parameters();
+            assert!(sctp_stream_parameters.is_some());
+            assert!(!sctp_stream_parameters.unwrap().ordered());
+            assert_eq!(
+                sctp_stream_parameters.unwrap().max_packet_life_time(),
+                Some(0)
+            );
+            assert_eq!(sctp_stream_parameters.unwrap().max_retransmits(), None);
+        }
+    });
+}
+
+#[test]
+fn produce_data_with_ordered_and_max_retransmits_0_rejects() {
+    future::block_on(async move {
+        let (_worker, _router, transport1, _transport2) = init().await;
+
+        assert!(matches!(
+            transport1
+                .produce_data(DataProducerOptions::new_sctp(SctpStreamParameters {
+                    stream_id: 999,
+                    ordered: true,
+                    max_packet_life_time: None,
+                    max_retransmits: Some(0),
+                }))
+                .await,
+            Err(ProduceDataError::Request(RequestError::Response { .. })),
+        ));
+    });
+}
+
+#[test]
+fn produce_data_with_max_packet_life_time_0_and_max_retransmits_rejects() {
+    future::block_on(async move {
+        let (_worker, _router, transport1, _transport2) = init().await;
+
+        assert!(matches!(
+            transport1
+                .produce_data(DataProducerOptions::new_sctp(SctpStreamParameters {
+                    stream_id: 999,
+                    ordered: false,
+                    max_packet_life_time: Some(0),
+                    max_retransmits: Some(5),
+                }))
                 .await,
             Err(ProduceDataError::Request(RequestError::Response { .. })),
         ));

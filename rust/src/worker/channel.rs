@@ -7,7 +7,7 @@ use atomic_take::AtomicTake;
 use hash_hasher::HashedMap;
 use log::{debug, error, trace, warn};
 use lru::LruCache;
-use mediasoup_sys::fbs::{message, notification, request, response};
+use mediasoup_sys::fbs::{message, notification, response};
 use mediasoup_sys::UvAsyncT;
 use parking_lot::Mutex;
 use planus::ReadAsRoot;
@@ -129,6 +129,8 @@ fn deserialize_message(bytes: &[u8]) -> ChannelReceiveMessage<'_> {
 }
 
 struct ResponseError {
+    /// Error type name ("Error", "TypeError", "NotFoundError" or "WorkerClosedError").
+    name: String,
     reason: String,
 }
 
@@ -280,6 +282,12 @@ impl Channel {
                             // Request did not succeed.
                             if let Ok(Some(reason)) = response.reason() {
                                 let _ = sender.send(Err(ResponseError {
+                                    name: response
+                                        .error()
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or("Error")
+                                        .to_string(),
                                     reason: reason.to_string(),
                                 }));
                             }
@@ -387,11 +395,8 @@ impl Channel {
                 .push_back(Arc::clone(&buffer));
             if let Some(handle) = outgoing_message_buffer.handle {
                 if self.inner.worker_closed.load(Ordering::Acquire) {
-                    // Forbid all requests after worker closing except one worker closing request
-                    // TODO: We were checking before that inner.closed.
-                    if R::METHOD != request::Method::WorkerClose {
-                        return Err(RequestError::ChannelClosed);
-                    }
+                    // Forbid all requests after worker closing
+                    return Err(RequestError::ChannelClosed);
                 }
                 unsafe {
                     // Notify worker that there is something to read
@@ -420,6 +425,7 @@ impl Channel {
         let response_result = match response_result_fut {
             Ok(response_result) => response_result,
             Err(_closed) => Err(ResponseError {
+                name: String::from("WorkerClosedError"),
                 reason: String::from("ChannelClosed"),
             }),
         };
@@ -445,14 +451,15 @@ impl Channel {
                     }
                 }
             }
-            Err(ResponseError { reason }) => {
+            Err(ResponseError { name, reason }) => {
                 debug!(
-                    "request failed [method:{:?}, id:{}]: {}",
+                    "request failed [method:{:?}, id:{}]: {} [name:{}]",
                     R::METHOD,
                     id,
-                    reason
+                    reason,
+                    name
                 );
-                if reason.contains("not found") {
+                if name == "NotFoundError" {
                     if let Some(default_response) = R::default_for_soft_error() {
                         Ok(default_response)
                     } else {
@@ -487,7 +494,11 @@ impl Channel {
                 .push_back(Arc::clone(&message));
             if let Some(handle) = outgoing_message_buffer.handle {
                 if self.inner.worker_closed.load(Ordering::Acquire) {
-                    return Err(NotificationError::ChannelClosed);
+                    // Forbid all notifications after worker closing except one
+                    // worker closing request
+                    if N::EVENT != notification::Event::WorkerClose {
+                        return Err(NotificationError::ChannelClosed);
+                    }
                 }
                 unsafe {
                     // Notify worker that there is something to read
@@ -502,6 +513,7 @@ impl Channel {
 
         Ok(())
     }
+
     pub(crate) fn subscribe_to_notifications<F>(
         &self,
         target_id: SubscriptionTarget,

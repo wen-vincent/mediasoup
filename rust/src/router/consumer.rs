@@ -1,16 +1,13 @@
 #[cfg(test)]
 mod tests;
 
-use crate::data_structures::{AppData, RtpPacketTraceInfo, SsrcTraceInfo, TraceEventDirection};
+use crate::fbs::{FromFbs, ToFbs, TryFromFbs};
 use crate::messages::{
     ConsumerCloseRequest, ConsumerDumpRequest, ConsumerEnableTraceEventRequest,
     ConsumerGetStatsRequest, ConsumerPauseRequest, ConsumerRequestKeyFrameRequest,
     ConsumerResumeRequest, ConsumerSetPreferredLayersRequest, ConsumerSetPriorityRequest,
 };
 use crate::producer::{Producer, ProducerId, ProducerStat, ProducerType, WeakProducer};
-use crate::rtp_parameters::{
-    MediaKind, MimeType, RtpCapabilities, RtpEncodingParameters, RtpParameters,
-};
 use crate::transport::Transport;
 use crate::uuid_based_wrapper_type;
 use crate::worker::{Channel, NotificationParseError, RequestError, SubscriptionHandler};
@@ -19,6 +16,12 @@ use event_listener_primitives::{Bag, BagOnce, HandlerId};
 use log::{debug, error};
 use mediasoup_sys::fbs::{
     consumer, notification, response, rtp_parameters, rtp_stream, rtx_stream,
+};
+use mediasoup_types::data_structures::{
+    AppData, RtpPacketTraceInfo, SsrcTraceInfo, TraceEventDirection,
+};
+use mediasoup_types::rtp_parameters::{
+    MediaKind, MimeType, RtpCapabilities, RtpEncodingParameters, RtpParameters,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -43,15 +46,21 @@ pub struct ConsumerLayers {
     pub temporal_layer: Option<u8>,
 }
 
-impl ConsumerLayers {
-    pub(crate) fn to_fbs(self) -> consumer::ConsumerLayers {
+impl ToFbs for ConsumerLayers {
+    type FbsType = consumer::ConsumerLayers;
+
+    fn to_fbs(&self) -> Self::FbsType {
         consumer::ConsumerLayers {
             spatial_layer: self.spatial_layer,
             temporal_layer: self.temporal_layer,
         }
     }
+}
 
-    pub(crate) fn from_fbs(consumer_layers: consumer::ConsumerLayers) -> Self {
+impl FromFbs for ConsumerLayers {
+    type FbsType = consumer::ConsumerLayers;
+
+    fn from_fbs(consumer_layers: &Self::FbsType) -> Self {
         Self {
             spatial_layer: consumer_layers.spatial_layer,
             temporal_layer: consumer_layers.temporal_layer,
@@ -74,12 +83,14 @@ pub struct ConsumerScore {
     pub producer_scores: Vec<u8>,
 }
 
-impl ConsumerScore {
-    pub(crate) fn from_fbs(consumer_score: consumer::ConsumerScore) -> Self {
+impl FromFbs for ConsumerScore {
+    type FbsType = consumer::ConsumerScore;
+
+    fn from_fbs(consumer_score: &Self::FbsType) -> Self {
         Self {
             score: consumer_score.score,
             producer_score: consumer_score.producer_score,
-            producer_scores: consumer_score.producer_scores.into_iter().collect(),
+            producer_scores: consumer_score.producer_scores.clone().into_iter().collect(),
         }
     }
 }
@@ -162,10 +173,11 @@ pub struct RtpStreamParams {
     pub rtx_payload_type: Option<u8>,
 }
 
-impl RtpStreamParams {
-    pub(crate) fn from_fbs_ref(
-        params: rtp_stream::ParamsRef<'_>,
-    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+impl<'a> TryFromFbs<'a> for RtpStreamParams {
+    type FbsType = rtp_stream::ParamsRef<'a>;
+    type Error = Box<dyn Error + Send + Sync>;
+
+    fn try_from_fbs(params: Self::FbsType) -> Result<Self, Self::Error> {
         Ok(Self {
             clock_rate: params.clock_rate()?,
             cname: params.cname()?.to_string(),
@@ -198,10 +210,11 @@ pub struct RtxStreamParams {
     pub rrid: Option<String>,
 }
 
-impl RtxStreamParams {
-    pub(crate) fn from_fbs_ref(
-        params: rtx_stream::ParamsRef<'_>,
-    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+impl<'a> TryFromFbs<'a> for RtxStreamParams {
+    type FbsType = rtx_stream::ParamsRef<'a>;
+    type Error = Box<dyn Error + Send + Sync>;
+
+    fn try_from_fbs(params: Self::FbsType) -> Result<Self, Self::Error> {
         Ok(Self {
             clock_rate: params.clock_rate()?,
             cname: params.cname()?.to_string(),
@@ -221,12 +234,13 @@ pub struct RtpStream {
     pub score: u8,
 }
 
-impl RtpStream {
-    pub(crate) fn from_fbs_ref(
-        dump: rtp_stream::DumpRef<'_>,
-    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+impl<'a> TryFromFbs<'a> for RtpStream {
+    type FbsType = rtp_stream::DumpRef<'a>;
+    type Error = Box<dyn Error + Send + Sync>;
+
+    fn try_from_fbs(dump: Self::FbsType) -> Result<Self, Self::Error> {
         Ok(Self {
-            params: RtpStreamParams::from_fbs_ref(dump.params()?)?,
+            params: RtpStreamParams::try_from_fbs(dump.params()?)?,
             score: dump.score()?,
         })
     }
@@ -270,20 +284,21 @@ pub struct ConsumerDump {
     pub current_temporal_layer: Option<i16>,
 }
 
-impl ConsumerDump {
-    pub(crate) fn from_fbs_ref(
-        dump: consumer::DumpResponseRef<'_>,
-    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+impl<'a> TryFromFbs<'a> for ConsumerDump {
+    type FbsType = consumer::DumpResponseRef<'a>;
+    type Error = Box<dyn Error + Send + Sync>;
+
+    fn try_from_fbs(dump: Self::FbsType) -> Result<Self, Self::Error> {
         let dump = dump.data();
 
         Ok(Self {
             id: dump?.base()?.id()?.parse()?,
-            kind: MediaKind::from_fbs(dump?.base()?.kind()?),
+            kind: MediaKind::from_fbs(&dump?.base()?.kind()?),
             paused: dump?.base()?.paused()?,
             priority: dump?.base()?.priority()?,
             producer_id: dump?.base()?.producer_id()?.parse()?,
             producer_paused: dump?.base()?.producer_paused()?,
-            rtp_parameters: RtpParameters::from_fbs_ref(dump?.base()?.rtp_parameters()?)?,
+            rtp_parameters: RtpParameters::try_from_fbs(dump?.base()?.rtp_parameters()?)?,
             supported_codec_payload_types: Vec::from(
                 dump?.base()?.supported_codec_payload_types()?,
             ),
@@ -291,21 +306,21 @@ impl ConsumerDump {
                 .base()?
                 .trace_event_types()?
                 .iter()
-                .map(|trace_event_type| Ok(ConsumerTraceEventType::from_fbs(trace_event_type?)))
+                .map(|trace_event_type| Ok(ConsumerTraceEventType::from_fbs(&trace_event_type?)))
                 .collect::<Result<_, Box<dyn Error + Send + Sync>>>()?,
-            r#type: ConsumerType::from_fbs(dump?.base()?.type_()?),
+            r#type: ConsumerType::from_fbs(&dump?.base()?.type_()?),
             consumable_rtp_encodings: dump?
                 .base()?
                 .consumable_rtp_encodings()?
                 .iter()
                 .map(|encoding_parameters| {
-                    RtpEncodingParameters::from_fbs_ref(encoding_parameters?)
+                    RtpEncodingParameters::try_from_fbs(encoding_parameters?)
                 })
                 .collect::<Result<_, Box<dyn Error + Send + Sync>>>()?,
             rtp_streams: dump?
                 .rtp_streams()?
                 .iter()
-                .map(|stream| RtpStream::from_fbs_ref(stream?))
+                .map(|stream| RtpStream::try_from_fbs(stream?))
                 .collect::<Result<_, Box<dyn Error + Send + Sync>>>()?,
             preferred_spatial_layer: dump?.preferred_spatial_layer()?,
             target_spatial_layer: dump?.target_spatial_layer()?,
@@ -342,8 +357,10 @@ impl From<ProducerType> for ConsumerType {
     }
 }
 
-impl ConsumerType {
-    pub(crate) fn to_fbs(self) -> rtp_parameters::Type {
+impl ToFbs for ConsumerType {
+    type FbsType = rtp_parameters::Type;
+
+    fn to_fbs(&self) -> Self::FbsType {
         match self {
             ConsumerType::Simple => rtp_parameters::Type::Simple,
             ConsumerType::Simulcast => rtp_parameters::Type::Simulcast,
@@ -351,8 +368,12 @@ impl ConsumerType {
             ConsumerType::Pipe => rtp_parameters::Type::Pipe,
         }
     }
+}
 
-    pub(crate) fn from_fbs(r#type: rtp_parameters::Type) -> ConsumerType {
+impl FromFbs for ConsumerType {
+    type FbsType = rtp_parameters::Type;
+
+    fn from_fbs(r#type: &Self::FbsType) -> Self {
         match r#type {
             rtp_parameters::Type::Simple => ConsumerType::Simple,
             rtp_parameters::Type::Simulcast => ConsumerType::Simulcast,
@@ -375,8 +396,9 @@ pub struct ConsumerStat {
     pub rtx_ssrc: Option<u32>,
     pub kind: MediaKind,
     pub mime_type: MimeType,
-    pub packets_lost: u64,
+    pub packets_lost: i32,
     pub fraction_lost: u8,
+    pub jitter: u32,
     pub packets_discarded: u64,
     pub packets_retransmitted: u64,
     pub packets_repaired: u64,
@@ -384,31 +406,35 @@ pub struct ConsumerStat {
     pub nack_packet_count: u64,
     pub pli_count: u64,
     pub fir_count: u64,
-    pub score: u8,
     pub packet_count: u64,
     pub byte_count: u64,
-    pub bitrate: u32,
+    pub bitrate: u64,
     pub round_trip_time: Option<f32>,
+    pub rtx_packets_discarded: Option<u64>,
+    pub score: u8,
 }
 
-impl ConsumerStat {
-    pub(crate) fn from_fbs(stats: &rtp_stream::Stats) -> Self {
+impl FromFbs for ConsumerStat {
+    type FbsType = rtp_stream::Stats;
+
+    fn from_fbs(stats: &Self::FbsType) -> Self {
         let rtp_stream::StatsData::SendStats(ref stats) = stats.data else {
-            panic!("Wrong message from worker");
+            panic!("Wrong message from worker: {stats:?}");
         };
 
         let rtp_stream::StatsData::BaseStats(ref base) = stats.base.data else {
-            panic!("Wrong message from worker");
+            panic!("Wrong message from worker: {stats:?}");
         };
 
         Self {
             timestamp: base.timestamp,
             ssrc: base.ssrc,
             rtx_ssrc: base.rtx_ssrc,
-            kind: MediaKind::from_fbs(base.kind),
+            kind: MediaKind::from_fbs(&base.kind),
             mime_type: base.mime_type.to_string().parse().unwrap(),
             packets_lost: base.packets_lost,
             fraction_lost: base.fraction_lost,
+            jitter: base.jitter,
             packets_discarded: base.packets_discarded,
             packets_retransmitted: base.packets_retransmitted,
             packets_repaired: base.packets_repaired,
@@ -416,34 +442,31 @@ impl ConsumerStat {
             nack_packet_count: base.nack_packet_count,
             pli_count: base.pli_count,
             fir_count: base.fir_count,
-            score: base.score,
             packet_count: stats.packet_count,
             byte_count: stats.byte_count,
             bitrate: stats.bitrate,
-            round_trip_time: Some(base.round_trip_time),
+            round_trip_time: base.round_trip_time,
+            rtx_packets_discarded: Some(base.rtx_packets_discarded),
+            score: base.score,
         }
     }
 }
 
-/// RTC statistics of the consumer, may or may not include producer statistics.
+/// RTC statistics of a single RTP stream of the consumer.
+//
+// NOTE: `Inbound` must come first because serde tries untagged variants in
+// order and the fields of `ConsumerStat` are a subset of those of
+// `ProducerStat`, so `Outbound` would also match an inbound entry. The other
+// way around cannot happen since `bitrateByLayer` is mandatory and only
+// `ProducerStat` has it.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(untagged)]
-pub enum ConsumerStats {
-    /// RTC statistics without producer
-    JustConsumer((ConsumerStat,)),
-    /// RTC statistics with producer
-    WithProducer((ConsumerStat, ProducerStat)),
-}
-
-impl ConsumerStats {
-    /// RTC statistics of the consumer
-    pub fn consumer_stats(&self) -> &ConsumerStat {
-        match self {
-            ConsumerStats::JustConsumer((consumer_stat,)) => consumer_stat,
-            ConsumerStats::WithProducer((consumer_stat, _)) => consumer_stat,
-        }
-    }
+pub enum ConsumerRtpStreamStat {
+    /// RTP stream received by mediasoup from the producing endpoint.
+    Inbound(ProducerStat),
+    /// RTP stream sent by mediasoup to the consuming endpoint.
+    Outbound(ConsumerStat),
 }
 
 /// 'trace' event data.
@@ -495,40 +518,48 @@ pub enum ConsumerTraceEventData {
     },
 }
 
-impl ConsumerTraceEventData {
-    pub(crate) fn from_fbs(data: consumer::TraceNotification) -> Self {
+impl FromFbs for ConsumerTraceEventData {
+    type FbsType = consumer::TraceNotification;
+
+    fn from_fbs(data: &Self::FbsType) -> Self {
         match data.type_ {
             consumer::TraceEventType::Rtp => ConsumerTraceEventData::Rtp {
                 timestamp: data.timestamp,
-                direction: TraceEventDirection::from_fbs(data.direction),
+                direction: TraceEventDirection::from_fbs(&data.direction),
                 info: {
-                    let Some(consumer::TraceInfo::RtpTraceInfo(info)) = data.info else {
+                    let Some(consumer::TraceInfo::RtpTraceInfo(info)) = &data.info else {
                         panic!("Wrong message from worker: {data:?}");
                     };
 
-                    RtpPacketTraceInfo::from_fbs(*info.rtp_packet, info.is_rtx)
+                    RtpPacketTraceInfo {
+                        is_rtx: info.is_rtx,
+                        ..RtpPacketTraceInfo::from_fbs(info.rtp_packet.as_ref())
+                    }
                 },
             },
             consumer::TraceEventType::Keyframe => ConsumerTraceEventData::KeyFrame {
                 timestamp: data.timestamp,
-                direction: TraceEventDirection::from_fbs(data.direction),
+                direction: TraceEventDirection::from_fbs(&data.direction),
                 info: {
-                    let Some(consumer::TraceInfo::KeyFrameTraceInfo(info)) = data.info else {
+                    let Some(consumer::TraceInfo::KeyFrameTraceInfo(info)) = &data.info else {
                         panic!("Wrong message from worker: {data:?}");
                     };
 
-                    RtpPacketTraceInfo::from_fbs(*info.rtp_packet, info.is_rtx)
+                    RtpPacketTraceInfo {
+                        is_rtx: info.is_rtx,
+                        ..RtpPacketTraceInfo::from_fbs(info.rtp_packet.as_ref())
+                    }
                 },
             },
             consumer::TraceEventType::Nack => ConsumerTraceEventData::Nack {
                 timestamp: data.timestamp,
-                direction: TraceEventDirection::from_fbs(data.direction),
+                direction: TraceEventDirection::from_fbs(&data.direction),
             },
             consumer::TraceEventType::Pli => ConsumerTraceEventData::Pli {
                 timestamp: data.timestamp,
-                direction: TraceEventDirection::from_fbs(data.direction),
+                direction: TraceEventDirection::from_fbs(&data.direction),
                 info: {
-                    let Some(consumer::TraceInfo::PliTraceInfo(info)) = data.info else {
+                    let Some(consumer::TraceInfo::PliTraceInfo(info)) = &data.info else {
                         panic!("Wrong message from worker: {data:?}");
                     };
 
@@ -537,9 +568,9 @@ impl ConsumerTraceEventData {
             },
             consumer::TraceEventType::Fir => ConsumerTraceEventData::Fir {
                 timestamp: data.timestamp,
-                direction: TraceEventDirection::from_fbs(data.direction),
+                direction: TraceEventDirection::from_fbs(&data.direction),
                 info: {
-                    let Some(consumer::TraceInfo::FirTraceInfo(info)) = data.info else {
+                    let Some(consumer::TraceInfo::FirTraceInfo(info)) = &data.info else {
                         panic!("Wrong message from worker: {data:?}");
                     };
 
@@ -566,8 +597,10 @@ pub enum ConsumerTraceEventType {
     Fir,
 }
 
-impl ConsumerTraceEventType {
-    pub(crate) fn to_fbs(self) -> consumer::TraceEventType {
+impl ToFbs for ConsumerTraceEventType {
+    type FbsType = consumer::TraceEventType;
+
+    fn to_fbs(&self) -> Self::FbsType {
         match self {
             ConsumerTraceEventType::Rtp => consumer::TraceEventType::Rtp,
             ConsumerTraceEventType::KeyFrame => consumer::TraceEventType::Keyframe,
@@ -576,8 +609,12 @@ impl ConsumerTraceEventType {
             ConsumerTraceEventType::Fir => consumer::TraceEventType::Fir,
         }
     }
+}
 
-    pub(crate) fn from_fbs(event_type: consumer::TraceEventType) -> Self {
+impl FromFbs for ConsumerTraceEventType {
+    type FbsType = consumer::TraceEventType;
+
+    fn from_fbs(event_type: &Self::FbsType) -> Self {
         match event_type {
             consumer::TraceEventType::Rtp => ConsumerTraceEventType::Rtp,
             consumer::TraceEventType::Keyframe => ConsumerTraceEventType::KeyFrame,
@@ -587,6 +624,7 @@ impl ConsumerTraceEventType {
         }
     }
 }
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "event", rename_all = "lowercase", content = "data")]
 enum Notification {
@@ -599,10 +637,11 @@ enum Notification {
     Trace(ConsumerTraceEventData),
 }
 
-impl Notification {
-    pub(crate) fn from_fbs(
-        notification: notification::NotificationRef<'_>,
-    ) -> Result<Self, NotificationParseError> {
+impl<'a> TryFromFbs<'a> for Notification {
+    type FbsType = notification::NotificationRef<'a>;
+    type Error = NotificationParseError;
+
+    fn try_from_fbs(notification: Self::FbsType) -> Result<Self, Self::Error> {
         match notification.event().unwrap() {
             notification::Event::ConsumerProducerClose => Ok(Notification::ProducerClose),
             notification::Event::ConsumerProducerPause => Ok(Notification::ProducerPause),
@@ -626,7 +665,7 @@ impl Notification {
                 };
 
                 let score_fbs = consumer::ConsumerScore::try_from(body.score().unwrap()).unwrap();
-                let score = ConsumerScore::from_fbs(score_fbs);
+                let score = ConsumerScore::from_fbs(&score_fbs);
 
                 Ok(Notification::Score(score))
             }
@@ -640,7 +679,7 @@ impl Notification {
                 match body.layers().unwrap() {
                     Some(layers) => {
                         let layers_fbs = consumer::ConsumerLayers::try_from(layers).unwrap();
-                        let layers = ConsumerLayers::from_fbs(layers_fbs);
+                        let layers = ConsumerLayers::from_fbs(&layers_fbs);
 
                         Ok(Notification::LayersChange(Some(layers)))
                     }
@@ -655,7 +694,7 @@ impl Notification {
                 };
 
                 let trace_notification_fbs = consumer::TraceNotification::try_from(body).unwrap();
-                let trace_notification = ConsumerTraceEventData::from_fbs(trace_notification_fbs);
+                let trace_notification = ConsumerTraceEventData::from_fbs(&trace_notification_fbs);
 
                 Ok(Notification::Trace(trace_notification))
             }
@@ -731,8 +770,16 @@ impl Inner {
                 self.executor
                     .spawn(async move {
                         if weak_producer.upgrade().is_some() {
-                            if let Err(error) = channel.request(transport_id, request).await {
-                                error!("consumer closing failed on drop: {}", error);
+                            match channel.request(transport_id, request).await {
+                                Err(RequestError::ChannelClosed) => {
+                                    debug!(
+                                        "consumer closing failed on drop: Channel already closed"
+                                    );
+                                }
+                                Err(error) => {
+                                    error!("consumer closing failed on drop: {}", error);
+                                }
+                                Ok(_) => {}
                             }
                         }
                     })
@@ -808,7 +855,7 @@ impl Consumer {
             let inner_weak = Arc::clone(&inner_weak);
 
             channel.subscribe_to_notifications(id.into(), move |notification| {
-                match Notification::from_fbs(notification) {
+                match Notification::try_from_fbs(notification) {
                     Ok(notification) => match notification {
                         Notification::ProducerClose => {
                             if !closed.load(Ordering::SeqCst) {
@@ -830,9 +877,13 @@ impl Consumer {
                             }
                         }
                         Notification::ProducerPause => {
-                            let mut producer_paused = producer_paused.lock();
-                            let paused = *paused.lock();
-                            *producer_paused = true;
+                            let paused = {
+                                let paused = paused.lock();
+                                let mut producer_paused = producer_paused.lock();
+                                *producer_paused = true;
+
+                                *paused
+                            };
 
                             handlers.producer_pause.call_simple();
 
@@ -841,9 +892,13 @@ impl Consumer {
                             }
                         }
                         Notification::ProducerResume => {
-                            let mut producer_paused = producer_paused.lock();
-                            let paused = *paused.lock();
-                            *producer_paused = false;
+                            let paused = {
+                                let paused = paused.lock();
+                                let mut producer_paused = producer_paused.lock();
+                                *producer_paused = false;
+
+                                *paused
+                            };
 
                             handlers.producer_resume.call_simple();
 
@@ -1020,7 +1075,7 @@ impl Consumer {
     ///
     /// Check the [RTC Statistics](https://mediasoup.org/documentation/v3/mediasoup/rtc-statistics/)
     /// section for more details (TypeScript-oriented, but concepts apply here as well).
-    pub async fn get_stats(&self) -> Result<ConsumerStats, RequestError> {
+    pub async fn get_stats(&self) -> Result<Vec<ConsumerRtpStreamStat>, RequestError> {
         debug!("get_stats()");
 
         let response = self
@@ -1030,22 +1085,25 @@ impl Consumer {
             .await?;
 
         if let response::Body::ConsumerGetStatsResponse(data) = response {
-            match data.stats.len() {
-                0 => panic!("Empty stats response from worker"),
-                1 => {
-                    let consumer_stat = ConsumerStat::from_fbs(&data.stats[0]);
+            let mut stats = Vec::<ConsumerRtpStreamStat>::with_capacity(data.stats.len());
 
-                    Ok(ConsumerStats::JustConsumer((consumer_stat,)))
-                }
-                _ => {
-                    let consumer_stat = ConsumerStat::from_fbs(&data.stats[0]);
-                    let producer_stat = ProducerStat::from_fbs(&data.stats[1]);
-
-                    Ok(ConsumerStats::WithProducer((consumer_stat, producer_stat)))
+            for stat in &data.stats {
+                match stat.data {
+                    rtp_stream::StatsData::SendStats(_) => {
+                        stats.push(ConsumerRtpStreamStat::Outbound(ConsumerStat::from_fbs(
+                            stat,
+                        )));
+                    }
+                    rtp_stream::StatsData::RecvStats(_) => {
+                        stats.push(ConsumerRtpStreamStat::Inbound(ProducerStat::from_fbs(stat)));
+                    }
+                    _ => panic!("Wrong message from worker: {stat:?}"),
                 }
             }
+
+            Ok(stats)
         } else {
-            panic!("Wrong message from worker");
+            panic!("Wrong message from worker: {response:?}");
         }
     }
 
@@ -1058,9 +1116,13 @@ impl Consumer {
             .request(self.id(), ConsumerPauseRequest {})
             .await?;
 
-        let mut paused = self.inner.paused.lock();
-        let was_paused = *paused || *self.inner.producer_paused.lock();
-        *paused = true;
+        let was_paused = {
+            let mut paused = self.inner.paused.lock();
+            let was_paused = *paused || *self.inner.producer_paused.lock();
+            *paused = true;
+
+            was_paused
+        };
 
         if !was_paused {
             self.inner.handlers.pause.call_simple();
@@ -1078,9 +1140,13 @@ impl Consumer {
             .request(self.id(), ConsumerResumeRequest {})
             .await?;
 
-        let mut paused = self.inner.paused.lock();
-        let was_paused = *paused || *self.inner.producer_paused.lock();
-        *paused = false;
+        let was_paused = {
+            let mut paused = self.inner.paused.lock();
+            let was_paused = *paused || *self.inner.producer_paused.lock();
+            *paused = false;
+
+            was_paused
+        };
 
         if was_paused {
             self.inner.handlers.resume.call_simple();

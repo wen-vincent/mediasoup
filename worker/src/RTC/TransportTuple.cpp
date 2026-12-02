@@ -3,11 +3,12 @@
 
 #include "RTC/TransportTuple.hpp"
 #include "Logger.hpp"
-#include <string>
+#include "MediaSoupErrors.hpp"
+#include <cstring> // std::memcpy()
 
 namespace RTC
 {
-	/* Static methods. */
+	/* Class methods. */
 
 	TransportTuple::Protocol TransportTuple::ProtocolFromFbs(FBS::Transport::Protocol protocol)
 	{
@@ -16,10 +17,19 @@ namespace RTC
 		switch (protocol)
 		{
 			case FBS::Transport::Protocol::UDP:
+			{
 				return TransportTuple::Protocol::UDP;
+			}
 
 			case FBS::Transport::Protocol::TCP:
+			{
 				return TransportTuple::Protocol::TCP;
+			}
+
+			default:
+			{
+				MS_THROW_TYPE_ERROR("invalid protocol [value:%" PRIu8 "]", static_cast<uint8_t>(protocol));
+			}
 		}
 	}
 
@@ -30,25 +40,59 @@ namespace RTC
 		switch (protocol)
 		{
 			case TransportTuple::Protocol::UDP:
+			{
 				return FBS::Transport::Protocol::UDP;
+			}
 
 			case TransportTuple::Protocol::TCP:
+			{
 				return FBS::Transport::Protocol::TCP;
+			}
+
+				NO_DEFAULT();
 		}
 	}
 
 	/* Instance methods. */
 
-	void TransportTuple::CloseTcpConnection()
+	void TransportTuple::Dump(int indentation) const
 	{
 		MS_TRACE();
 
-		if (this->protocol == Protocol::UDP)
+		MS_DUMP_CLEAN(indentation, "<TransportTuple>");
+
+		int family;
+		std::string ip;
+		uint16_t port;
+
+		Utils::IP::GetAddressInfo(GetLocalAddress(), family, ip, port);
+
+		MS_DUMP_CLEAN(indentation, "  localIp: %s", ip.c_str());
+		MS_DUMP_CLEAN(indentation, "  localPort: %" PRIu16, port);
+
+		Utils::IP::GetAddressInfo(GetRemoteAddress(), family, ip, port);
+
+		MS_DUMP_CLEAN(indentation, "  remoteIp: %s", ip.c_str());
+		MS_DUMP_CLEAN(indentation, "  remotePort: %" PRIu16, port);
+
+		switch (GetProtocol())
 		{
-			MS_ABORT("cannot delete a UDP socket");
+			case Protocol::UDP:
+			{
+				MS_DUMP_CLEAN(indentation, "  protocol: udp");
+
+				break;
+			}
+
+			case Protocol::TCP:
+			{
+				MS_DUMP_CLEAN(indentation, "  protocol: tcp");
+
+				break;
+			}
 		}
 
-		this->tcpConnection->TriggerClose();
+		MS_DUMP_CLEAN(indentation, "</TransportTuple>");
 	}
 
 	flatbuffers::Offset<FBS::Transport::Tuple> TransportTuple::FillBuffer(
@@ -67,121 +111,128 @@ namespace RTC
 
 		Utils::IP::GetAddressInfo(GetRemoteAddress(), family, remoteIp, remotePort);
 
-		auto protocol = TransportTuple::ProtocolToFbs(GetProtocol());
+		const auto protocol               = TransportTuple::ProtocolToFbs(GetProtocol());
+		const auto& localAnnouncedAddress = GetLocalAnnouncedAddress();
 
 		return FBS::Transport::CreateTupleDirect(
 		  builder,
-		  (this->localAnnouncedAddress.empty() ? localIp : this->localAnnouncedAddress).c_str(),
+		  (localAnnouncedAddress.empty() ? localIp : localAnnouncedAddress).c_str(),
 		  localPort,
 		  remoteIp.c_str(),
 		  remotePort,
 		  protocol);
 	}
 
-	void TransportTuple::Dump() const
+	void TransportTuple::CloseTcpConnection()
 	{
 		MS_TRACE();
 
-		MS_DUMP("<TransportTuple>");
-
-		int family;
-		std::string ip;
-		uint16_t port;
-
-		Utils::IP::GetAddressInfo(GetLocalAddress(), family, ip, port);
-
-		MS_DUMP("  localIp: %s", ip.c_str());
-		MS_DUMP("  localPort: %" PRIu16, port);
-
-		Utils::IP::GetAddressInfo(GetRemoteAddress(), family, ip, port);
-
-		MS_DUMP("  remoteIp: %s", ip.c_str());
-		MS_DUMP("  remotePort: %" PRIu16, port);
-
-		switch (GetProtocol())
-		{
-			case Protocol::UDP:
-				MS_DUMP("  protocol: udp");
-				break;
-
-			case Protocol::TCP:
-				MS_DUMP("  protocol: tcp");
-				break;
-		}
-
-		MS_DUMP("</TransportTuple>");
-	}
-
-	/*
-	 * Hash for IPv4.
-	 *
-	 *  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-	 * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-	 * |              PORT             |             IP                |
-	 * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-	 * |              IP               |                           |F|P|
-	 * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-	 *
-	 * Hash for IPv6.
-	 *
-	 *  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-	 * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-	 * |              PORT             | IP[0] ^  IP[1] ^ IP[2] ^ IP[3]|
-	 * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-	 * |IP[0] ^  IP[1] ^ IP[2] ^ IP[3] |          IP[0] >> 16      |F|P|
-	 * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-	 */
-	void TransportTuple::SetHash()
-	{
-		MS_TRACE();
-
-		const struct sockaddr* remoteSockAddr = GetRemoteAddress();
-
-		switch (remoteSockAddr->sa_family)
-		{
-			case AF_INET:
-			{
-				const auto* remoteSockAddrIn = reinterpret_cast<const struct sockaddr_in*>(remoteSockAddr);
-
-				const uint64_t address = ntohl(remoteSockAddrIn->sin_addr.s_addr);
-				const uint64_t port    = ntohs(remoteSockAddrIn->sin_port);
-
-				this->hash = port << 48;
-				this->hash |= address << 16;
-				this->hash |= 0x0000; // AF_INET.
-
-				break;
-			}
-
-			case AF_INET6:
-			{
-				const auto* remoteSockAddrIn6 = reinterpret_cast<const struct sockaddr_in6*>(remoteSockAddr);
-				const auto* a =
-				  reinterpret_cast<const uint32_t*>(std::addressof(remoteSockAddrIn6->sin6_addr));
-
-				const auto address1 = a[0] ^ a[1] ^ a[2] ^ a[3];
-				const auto address2 = a[0];
-				const uint64_t port = ntohs(remoteSockAddrIn6->sin6_port);
-
-				this->hash = port << 48;
-				this->hash |= static_cast<uint64_t>(address1) << 16;
-				this->hash |= address2 >> 16 & 0xFFFC;
-				this->hash |= 0x0002; // AF_INET6.
-
-				break;
-			}
-		}
-
-		// Override least significant bit with protocol information:
-		// - If UDP, start with 0.
-		// - If TCP, start with 1.
 		if (this->protocol == Protocol::UDP)
 		{
-			this->hash |= 0x0000;
+			MS_ABORT("cannot delete a UDP socket");
 		}
-		else
+
+		this->tcpConnection->TriggerClose();
+	}
+
+	bool TransportTuple::TupleKey::operator==(const TupleKey& other) const noexcept
+	{
+		MS_TRACE();
+
+		if (this->protocol != other.protocol)
 		{
-			this->hash |= 0x0001;
+			return false;
+		}
+
+		switch (this->protocol)
+		{
+			// For UDP compare the remote address first (it discriminates faster) and then
+			// the socket.
+			case Protocol::UDP:
+			{
+				return Utils::IP::CompareAddresses(this->udpRemoteAddr, other.udpRemoteAddr) &&
+				       this->udpSocketOrTcpConnection == other.udpSocketOrTcpConnection;
+			}
+
+			// For TCP the connection pointer fully identifies the tuple.
+			case Protocol::TCP:
+			{
+				return this->udpSocketOrTcpConnection == other.udpSocketOrTcpConnection;
+			}
+
+				NO_DEFAULT();
+		}
+	}
+
+	size_t TransportTuple::TupleKeyHash::operator()(const TupleKey& key) const noexcept
+	{
+		MS_TRACE();
+
+		const auto protocolBits = static_cast<uint8_t>(key.protocol);
+
+		size_t seed = 0;
+
+		Utils::Crypto::HashCombine(seed, ankerl::unordered_dense::hash<uint8_t>{}(protocolBits));
+		Utils::Crypto::HashCombine(
+		  seed,
+		  ankerl::unordered_dense::hash<uintptr_t>{}(
+		    reinterpret_cast<uintptr_t>(key.udpSocketOrTcpConnection)));
+
+		switch (key.protocol)
+		{
+			case Protocol::UDP:
+			{
+				// For UDP also combine the remote address.
+				const auto familyBits = static_cast<uint16_t>(key.udpRemoteAddr->sa_family);
+
+				Utils::Crypto::HashCombine(seed, ankerl::unordered_dense::hash<uint16_t>{}(familyBits));
+
+				switch (key.udpRemoteAddr->sa_family)
+				{
+					case AF_INET:
+					{
+						const auto* const remoteIn = reinterpret_cast<const sockaddr_in*>(key.udpRemoteAddr);
+
+						Utils::Crypto::HashCombine(
+						  seed, ankerl::unordered_dense::hash<uint32_t>{}(remoteIn->sin_addr.s_addr));
+						Utils::Crypto::HashCombine(
+						  seed, ankerl::unordered_dense::hash<uint16_t>{}(remoteIn->sin_port));
+
+						break;
+					}
+
+					case AF_INET6:
+					{
+						const auto* const remoteIn6 = reinterpret_cast<const sockaddr_in6*>(key.udpRemoteAddr);
+						const auto* const addr      = remoteIn6->sin6_addr.s6_addr;
+
+						uint64_t hi;
+						uint64_t lo;
+
+						std::memcpy(std::addressof(hi), addr, sizeof(uint64_t));
+						std::memcpy(std::addressof(lo), addr + sizeof(uint64_t), sizeof(uint64_t));
+
+						Utils::Crypto::HashCombine(seed, ankerl::unordered_dense::hash<uint64_t>{}(hi));
+						Utils::Crypto::HashCombine(seed, ankerl::unordered_dense::hash<uint64_t>{}(lo));
+						Utils::Crypto::HashCombine(
+						  seed, ankerl::unordered_dense::hash<uint16_t>{}(remoteIn6->sin6_port));
+
+						break;
+					}
+
+					default:;
+				}
+
+				return seed;
+			}
+
+			case Protocol::TCP:
+			{
+				// For TCP the connection pointer is enough.
+				return seed;
+			}
+
+				NO_DEFAULT();
 		}
 	}
 } // namespace RTC

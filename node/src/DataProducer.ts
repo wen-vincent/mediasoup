@@ -1,85 +1,24 @@
 import { Logger } from './Logger';
 import { EnhancedEventEmitter } from './enhancedEvents';
+import type {
+	DataProducer,
+	DataProducerType,
+	DataProducerDump,
+	DataProducerStat,
+	DataProducerEvents,
+	DataProducerObserver,
+	DataProducerObserverEvents,
+} from './DataProducerTypes';
 import { Channel } from './Channel';
-import { TransportInternal } from './Transport';
-import {
-	SctpStreamParameters,
-	parseSctpStreamParameters,
-} from './SctpParameters';
-import { AppData } from './types';
+import type { TransportInternal } from './Transport';
+import type { SctpStreamParameters } from './sctpParametersTypes';
+import { parseSctpStreamParameters } from './sctpParametersFbsUtils';
+import type { AppData } from './types';
+import * as utils from './utils';
 import * as FbsTransport from './fbs/transport';
 import * as FbsNotification from './fbs/notification';
 import * as FbsRequest from './fbs/request';
 import * as FbsDataProducer from './fbs/data-producer';
-
-export type DataProducerOptions<DataProducerAppData extends AppData = AppData> =
-	{
-		/**
-		 * DataProducer id (just for Router.pipeToRouter() method).
-		 */
-		id?: string;
-
-		/**
-		 * SCTP parameters defining how the endpoint is sending the data.
-		 * Just if messages are sent over SCTP.
-		 */
-		sctpStreamParameters?: SctpStreamParameters;
-
-		/**
-		 * A label which can be used to distinguish this DataChannel from others.
-		 */
-		label?: string;
-
-		/**
-		 * Name of the sub-protocol used by this DataChannel.
-		 */
-		protocol?: string;
-
-		/**
-		 * Whether the data producer must start in paused mode. Default false.
-		 */
-		paused?: boolean;
-
-		/**
-		 * Custom application data.
-		 */
-		appData?: DataProducerAppData;
-	};
-
-export type DataProducerStat = {
-	type: string;
-	timestamp: number;
-	label: string;
-	protocol: string;
-	messagesReceived: number;
-	bytesReceived: number;
-};
-
-/**
- * DataProducer type.
- */
-export type DataProducerType = 'sctp' | 'direct';
-
-export type DataProducerEvents = {
-	transportclose: [];
-	listenererror: [string, Error];
-	// Private events.
-	'@close': [];
-};
-
-export type DataProducerObserver =
-	EnhancedEventEmitter<DataProducerObserverEvents>;
-
-export type DataProducerObserverEvents = {
-	close: [];
-	pause: [];
-	resume: [];
-};
-
-type DataProducerDump = DataProducerData & {
-	id: string;
-	paused: boolean;
-};
 
 type DataProducerInternal = TransportInternal & {
 	dataProducerId: string;
@@ -94,9 +33,10 @@ type DataProducerData = {
 
 const logger = new Logger('DataProducer');
 
-export class DataProducer<
-	DataProducerAppData extends AppData = AppData,
-> extends EnhancedEventEmitter<DataProducerEvents> {
+export class DataProducerImpl<DataProducerAppData extends AppData = AppData>
+	extends EnhancedEventEmitter<DataProducerEvents>
+	implements DataProducer
+{
 	// Internal data.
 	readonly #internal: DataProducerInternal;
 
@@ -119,9 +59,6 @@ export class DataProducer<
 	readonly #observer: DataProducerObserver =
 		new EnhancedEventEmitter<DataProducerObserverEvents>();
 
-	/**
-	 * @private
-	 */
 	constructor({
 		internal,
 		data,
@@ -146,81 +83,49 @@ export class DataProducer<
 		this.#appData = appData ?? ({} as DataProducerAppData);
 
 		this.handleWorkerNotifications();
+		this.handleListenerError();
 	}
 
-	/**
-	 * DataProducer id.
-	 */
 	get id(): string {
 		return this.#internal.dataProducerId;
 	}
 
-	/**
-	 * Whether the DataProducer is closed.
-	 */
 	get closed(): boolean {
 		return this.#closed;
 	}
 
-	/**
-	 * DataProducer type.
-	 */
 	get type(): DataProducerType {
 		return this.#data.type;
 	}
 
-	/**
-	 * SCTP stream parameters.
-	 */
 	get sctpStreamParameters(): SctpStreamParameters | undefined {
-		return this.#data.sctpStreamParameters;
+		return utils.clone(this.#data.sctpStreamParameters);
 	}
 
-	/**
-	 * DataChannel label.
-	 */
 	get label(): string {
 		return this.#data.label;
 	}
 
-	/**
-	 * DataChannel protocol.
-	 */
 	get protocol(): string {
 		return this.#data.protocol;
 	}
 
-	/**
-	 * Whether the DataProducer is paused.
-	 */
 	get paused(): boolean {
 		return this.#paused;
 	}
 
-	/**
-	 * App custom data.
-	 */
 	get appData(): DataProducerAppData {
 		return this.#appData;
 	}
 
-	/**
-	 * App custom data setter.
-	 */
 	set appData(appData: DataProducerAppData) {
 		this.#appData = appData;
 	}
 
-	/**
-	 * Observer.
-	 */
 	get observer(): DataProducerObserver {
 		return this.#observer;
 	}
 
-	/**
-	 * Close the DataProducer.
-	 */
 	close(): void {
 		if (this.#closed) {
 			return;
@@ -253,11 +158,6 @@ export class DataProducer<
 		this.#observer.safeEmit('close');
 	}
 
-	/**
-	 * Transport was closed.
-	 *
-	 * @private
-	 */
 	transportClosed(): void {
 		if (this.#closed) {
 			return;
@@ -276,9 +176,6 @@ export class DataProducer<
 		this.#observer.safeEmit('close');
 	}
 
-	/**
-	 * Dump DataProducer.
-	 */
 	async dump(): Promise<DataProducerDump> {
 		logger.debug('dump()');
 
@@ -297,9 +194,6 @@ export class DataProducer<
 		return parseDataProducerDumpResponse(produceResponse);
 	}
 
-	/**
-	 * Get DataProducer stats.
-	 */
 	async getStats(): Promise<DataProducerStat[]> {
 		logger.debug('getStats()');
 
@@ -318,9 +212,6 @@ export class DataProducer<
 		return [parseDataProducerStats(data)];
 	}
 
-	/**
-	 * Pause the DataProducer.
-	 */
 	async pause(): Promise<void> {
 		logger.debug('pause()');
 
@@ -341,9 +232,6 @@ export class DataProducer<
 		}
 	}
 
-	/**
-	 * Resume the DataProducer.
-	 */
 	async resume(): Promise<void> {
 		logger.debug('resume()');
 
@@ -364,14 +252,12 @@ export class DataProducer<
 		}
 	}
 
-	/**
-	 * Send data (just valid for DataProducers created on a DirectTransport).
-	 */
 	send(
 		message: string | Buffer,
 		ppid?: number,
 		subchannels?: number[],
-		requiredSubchannel?: number
+		requiredSubchannel?: number,
+		ignoredSubchannel?: number
 	): void {
 		if (typeof message !== 'string' && !Buffer.isBuffer(message)) {
 			throw new TypeError('message must be a string or a Buffer');
@@ -413,8 +299,6 @@ export class DataProducer<
 
 		const builder = this.#channel.bufferBuilder;
 
-		let dataOffset = 0;
-
 		const subchannelsOffset =
 			FbsDataProducer.SendNotification.createSubchannelsVector(
 				builder,
@@ -425,7 +309,7 @@ export class DataProducer<
 			message = Buffer.from(message);
 		}
 
-		dataOffset = FbsDataProducer.SendNotification.createDataVector(
+		const dataOffset = FbsDataProducer.SendNotification.createDataVector(
 			builder,
 			message
 		);
@@ -436,7 +320,8 @@ export class DataProducer<
 				ppid,
 				dataOffset,
 				subchannelsOffset,
-				requiredSubchannel ?? null
+				requiredSubchannel ?? null,
+				ignoredSubchannel ?? null
 			);
 
 		this.#channel.notify(
@@ -449,6 +334,15 @@ export class DataProducer<
 
 	private handleWorkerNotifications(): void {
 		// No need to subscribe to any event.
+	}
+
+	private handleListenerError(): void {
+		this.on('listenererror', (eventName, error) => {
+			logger.error(
+				`event listener threw an error [eventName:${eventName}]:`,
+				error
+			);
+		});
 	}
 }
 
@@ -470,9 +364,7 @@ export function dataProducerTypeToFbs(
 	}
 }
 
-export function dataProducerTypeFromFbs(
-	type: FbsDataProducer.Type
-): DataProducerType {
+function dataProducerTypeFromFbs(type: FbsDataProducer.Type): DataProducerType {
 	switch (type) {
 		case FbsDataProducer.Type.SCTP: {
 			return 'sctp';

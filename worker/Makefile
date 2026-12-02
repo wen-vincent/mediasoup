@@ -24,6 +24,7 @@ endif
 	clean-pip \
 	clean-subprojects \
 	clean-all \
+	check-wrap-status \
 	update-wrap-file \
 	mediasoup-worker \
 	libmediasoup-worker \
@@ -31,17 +32,19 @@ endif
 	xcode \
 	lint \
 	format \
+	tidy \
+	tidy-fix \
 	test \
 	test-asan-address \
 	test-asan-undefined \
-	test-asan-thread \
-	tidy \
 	fuzzer \
 	fuzzer-run-all \
 	docker \
 	docker-run \
 	docker-alpine \
-	docker-alpine-run
+	docker-alpine-run \
+	docker-386 \
+	docker-386-run
 
 default: mediasoup-worker
 
@@ -73,9 +76,12 @@ clean-subprojects: invoke
 clean-all: invoke
 	"$(PYTHON)" -m invoke clean-all
 
+check-wrap-status: invoke
+	"$(PYTHON)" -m invoke check-wrap-status
+
 # It requires the SUBPROJECT environment variable.
 update-wrap-file: invoke
-	"$(PYTHON)" -m invoke subprojects $(SUBPROJECT)
+	"$(PYTHON)" -m invoke update-wrap-file $(SUBPROJECT)
 
 mediasoup-worker: invoke
 	"$(PYTHON)" -m invoke mediasoup-worker
@@ -95,6 +101,12 @@ lint: invoke
 format: invoke
 	"$(PYTHON)" -m invoke format
 
+tidy: invoke
+	"$(PYTHON)" -m invoke tidy
+
+tidy-fix: invoke
+	"$(PYTHON)" -m invoke tidy-fix
+
 test: invoke
 	"$(PYTHON)" -m invoke test
 
@@ -103,12 +115,6 @@ test-asan-address: invoke
 
 test-asan-undefined: invoke
 	"$(PYTHON)" -m invoke test-asan-undefined
-
-test-asan-thread: invoke
-	"$(PYTHON)" -m invoke test-asan-thread
-
-tidy: invoke
-	"$(PYTHON)" -m invoke tidy
 
 fuzzer: invoke
 	"$(PYTHON)" -m invoke fuzzer
@@ -127,3 +133,9 @@ docker-alpine: invoke
 
 docker-alpine-run: invoke
 	"$(PYTHON)" -m invoke docker-alpine-run
+
+docker-386: invoke
+	"$(PYTHON)" -m invoke docker-386
+
+docker-386-run: invoke
+	"$(PYTHON)" -m invoke docker-386-run

@@ -4,12 +4,11 @@ mod tests;
 use crate::consumer::{Consumer, ConsumerId, ConsumerOptions};
 use crate::data_consumer::{DataConsumer, DataConsumerId, DataConsumerOptions, DataConsumerType};
 use crate::data_producer::{DataProducer, DataProducerId, DataProducerOptions, DataProducerType};
-use crate::data_structures::{AppData, SctpState};
+use crate::fbs::{FromFbs, TryFromFbs};
 use crate::messages::{TransportCloseRequest, TransportSendRtcpNotification};
 use crate::producer::{Producer, ProducerId, ProducerOptions};
 use crate::router::transport::{TransportImpl, TransportType};
 use crate::router::Router;
-use crate::sctp_parameters::SctpParameters;
 use crate::transport::{
     ConsumeDataError, ConsumeError, ProduceDataError, ProduceError, RecvRtpHeaderExtensions,
     RtpListener, SctpListener, Transport, TransportGeneric, TransportId, TransportTraceEventData,
@@ -23,21 +22,31 @@ use async_trait::async_trait;
 use event_listener_primitives::{Bag, BagOnce, HandlerId};
 use log::{debug, error};
 use mediasoup_sys::fbs::{direct_transport, notification, response, transport};
-use nohash_hasher::IntMap;
+use mediasoup_types::data_structures::{AppData, SctpState};
+use mediasoup_types::sctp_parameters::SctpParameters;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::error::Error;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, LazyLock, Weak};
+
+// NOTE: A DirectTransport never consumes data over SCTP, so no stream id is ever allocated and
+// this pool is intentionally left empty.
+static USED_SCTP_STREAM_IDS: LazyLock<Mutex<Vec<bool>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+static NEXT_SCTP_STREAM_ID: LazyLock<Mutex<u16>> = LazyLock::new(|| Mutex::new(0));
 
 /// [`DirectTransport`] options.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct DirectTransportOptions {
-    /// Maximum allowed size for direct messages sent from DataProducers.
+    /// Maximum allowed size for SCTP messages sent by DataConsumers (in bytes).
     /// Default 262_144.
-    pub max_message_size: u32,
+    pub max_send_message_size: u32,
+    /// Maximum allowed size for SCTP messages received by DataProducers (in bytes).
+    /// Default 262_144.
+    pub max_receive_message_size: u32,
     /// Custom application data.
     pub app_data: AppData,
 }
@@ -45,7 +54,8 @@ pub struct DirectTransportOptions {
 impl Default for DirectTransportOptions {
     fn default() -> Self {
         Self {
-            max_message_size: 262_144,
+            max_send_message_size: 262_144,
+            max_receive_message_size: 262_144,
             app_data: AppData::default(),
         }
     }
@@ -67,17 +77,19 @@ pub struct DirectTransportDump {
     pub data_consumer_ids: Vec<DataConsumerId>,
     pub recv_rtp_header_extensions: RecvRtpHeaderExtensions,
     pub rtp_listener: RtpListener,
-    pub max_message_size: u32,
+    pub max_send_message_size: u32,
+    pub max_receive_message_size: u32,
     pub sctp_parameters: Option<SctpParameters>,
     pub sctp_state: Option<SctpState>,
     pub sctp_listener: Option<SctpListener>,
     pub trace_event_types: Vec<TransportTraceEventType>,
 }
 
-impl DirectTransportDump {
-    pub(crate) fn from_fbs(
-        dump: direct_transport::DumpResponse,
-    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+impl<'a> TryFromFbs<'a> for DirectTransportDump {
+    type FbsType = direct_transport::DumpResponse;
+    type Error = Box<dyn Error + Send + Sync>;
+
+    fn try_from_fbs(dump: Self::FbsType) -> Result<Self, Self::Error> {
         Ok(Self {
             id: dump.base.id.parse()?,
             direct: true,
@@ -120,26 +132,20 @@ impl DirectTransportDump {
             recv_rtp_header_extensions: RecvRtpHeaderExtensions::from_fbs(
                 dump.base.recv_rtp_header_extensions.as_ref(),
             ),
-            rtp_listener: RtpListener::from_fbs(dump.base.rtp_listener.as_ref())?,
-            max_message_size: dump.base.max_message_size,
+            rtp_listener: RtpListener::try_from_fbs(*dump.base.rtp_listener)?,
+            max_send_message_size: dump.base.max_send_message_size,
+            max_receive_message_size: dump.base.max_receive_message_size,
             sctp_parameters: dump
                 .base
                 .sctp_parameters
                 .as_ref()
                 .map(|parameters| SctpParameters::from_fbs(parameters.as_ref())),
-            sctp_state: dump
-                .base
-                .sctp_state
-                .map(|state| SctpState::from_fbs(&state)),
+            sctp_state: FromFbs::from_fbs(&dump.base.sctp_state),
             sctp_listener: dump.base.sctp_listener.as_ref().map(|listener| {
-                SctpListener::from_fbs(listener.as_ref()).expect("Error parsing SctpListner")
+                SctpListener::try_from_fbs(listener.as_ref().clone())
+                    .expect("Error parsing SctpListner")
             }),
-            trace_event_types: dump
-                .base
-                .trace_event_types
-                .iter()
-                .map(TransportTraceEventType::from_fbs)
-                .collect(),
+            trace_event_types: FromFbs::from_fbs(&dump.base.trace_event_types),
         })
     }
 }
@@ -155,40 +161,38 @@ pub struct DirectTransportStat {
     pub timestamp: u64,
     pub sctp_state: Option<SctpState>,
     pub bytes_received: u64,
-    pub recv_bitrate: u32,
+    pub recv_bitrate: u64,
     pub bytes_sent: u64,
-    pub send_bitrate: u32,
+    pub send_bitrate: u64,
     pub rtp_bytes_received: u64,
-    pub rtp_recv_bitrate: u32,
+    pub rtp_recv_bitrate: u64,
     pub rtp_bytes_sent: u64,
-    pub rtp_send_bitrate: u32,
+    pub rtp_send_bitrate: u64,
     pub rtx_bytes_received: u64,
-    pub rtx_recv_bitrate: u32,
+    pub rtx_recv_bitrate: u64,
     pub rtx_bytes_sent: u64,
-    pub rtx_send_bitrate: u32,
+    pub rtx_send_bitrate: u64,
     pub probation_bytes_sent: u64,
-    pub probation_send_bitrate: u32,
+    pub probation_send_bitrate: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub available_outgoing_bitrate: Option<u32>,
+    pub available_outgoing_bitrate: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub available_incoming_bitrate: Option<u32>,
-    pub max_incoming_bitrate: Option<u32>,
-    pub max_outgoing_bitrate: Option<u32>,
-    pub min_outgoing_bitrate: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rtp_packet_loss_received: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rtp_packet_loss_sent: Option<f64>,
+    pub available_incoming_bitrate: Option<u64>,
+    pub max_incoming_bitrate: Option<u64>,
+    pub max_outgoing_bitrate: Option<u64>,
+    pub min_outgoing_bitrate: Option<u64>,
+    pub round_trip_time: Option<f32>,
 }
 
-impl DirectTransportStat {
-    pub(crate) fn from_fbs(
-        stats: direct_transport::GetStatsResponse,
-    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+impl<'a> TryFromFbs<'a> for DirectTransportStat {
+    type FbsType = direct_transport::GetStatsResponse;
+    type Error = Box<dyn Error + Send + Sync>;
+
+    fn try_from_fbs(stats: Self::FbsType) -> Result<Self, Self::Error> {
         Ok(Self {
             transport_id: stats.base.transport_id.parse()?,
             timestamp: stats.base.timestamp,
-            sctp_state: stats.base.sctp_state.as_ref().map(SctpState::from_fbs),
+            sctp_state: FromFbs::from_fbs(&stats.base.sctp_state),
             bytes_received: stats.base.bytes_received,
             recv_bitrate: stats.base.recv_bitrate,
             bytes_sent: stats.base.bytes_sent,
@@ -208,8 +212,7 @@ impl DirectTransportStat {
             max_incoming_bitrate: stats.base.max_incoming_bitrate,
             max_outgoing_bitrate: stats.base.max_outgoing_bitrate,
             min_outgoing_bitrate: stats.base.min_outgoing_bitrate,
-            rtp_packet_loss_received: stats.base.rtp_packet_loss_received,
-            rtp_packet_loss_sent: stats.base.rtp_packet_loss_sent,
+            round_trip_time: stats.base.round_trip_time,
         })
     }
 }
@@ -234,10 +237,11 @@ enum Notification {
     Rtcp(Vec<u8>),
 }
 
-impl Notification {
-    pub(crate) fn from_fbs(
-        notification: notification::NotificationRef<'_>,
-    ) -> Result<Self, NotificationParseError> {
+impl<'a> TryFromFbs<'a> for Notification {
+    type FbsType = notification::NotificationRef<'a>;
+    type Error = NotificationParseError;
+
+    fn try_from_fbs(notification: Self::FbsType) -> Result<Self, Self::Error> {
         match notification.event().unwrap() {
             notification::Event::TransportTrace => {
                 let Ok(Some(notification::BodyRef::TransportTraceNotification(body))) =
@@ -247,7 +251,7 @@ impl Notification {
                 };
 
                 let trace_notification_fbs = transport::TraceNotification::try_from(body).unwrap();
-                let trace_notification = TransportTraceEventData::from_fbs(trace_notification_fbs);
+                let trace_notification = TransportTraceEventData::from_fbs(&trace_notification_fbs);
 
                 Ok(Notification::Trace(trace_notification))
             }
@@ -271,7 +275,6 @@ impl Notification {
 struct Inner {
     id: TransportId,
     next_mid_for_consumers: AtomicUsize,
-    used_sctp_stream_ids: Mutex<IntMap<u16, bool>>,
     cname_for_producers: Mutex<Option<String>>,
     executor: Arc<Executor<'static>>,
     channel: Channel,
@@ -309,8 +312,14 @@ impl Inner {
 
                 self.executor
                     .spawn(async move {
-                        if let Err(error) = channel.request(router_id, request).await {
-                            error!("transport closing failed on drop: {}", error);
+                        match channel.request(router_id, request).await {
+                            Err(RequestError::ChannelClosed) => {
+                                debug!("transport closing failed on drop: Channel already closed");
+                            }
+                            Err(error) => {
+                                error!("transport closing failed on drop: {}", error);
+                            }
+                            Ok(_) => {}
                         }
                     })
                     .detach();
@@ -346,7 +355,6 @@ impl fmt::Debug for DirectTransport {
         f.debug_struct("DirectTransport")
             .field("id", &self.inner.id)
             .field("next_mid_for_consumers", &self.inner.next_mid_for_consumers)
-            .field("used_sctp_stream_ids", &self.inner.used_sctp_stream_ids)
             .field("cname_for_producers", &self.inner.cname_for_producers)
             .field("router", &self.inner.router)
             .field("closed", &self.inner.closed)
@@ -376,7 +384,11 @@ impl Transport for DirectTransport {
         debug!("produce()");
 
         let producer = self
-            .produce_impl(producer_options, TransportType::Direct)
+            .produce_impl(
+                producer_options,
+                TransportType::Direct,
+                /* enable_bwe */ false,
+            )
             .await?;
 
         self.inner.handlers.new_producer.call_simple(&producer);
@@ -388,7 +400,12 @@ impl Transport for DirectTransport {
         debug!("consume()");
 
         let consumer = self
-            .consume_impl(consumer_options, TransportType::Direct, false)
+            .consume_impl(
+                consumer_options,
+                TransportType::Direct,
+                false,
+                /* enable_bwe */ false,
+            )
             .await?;
 
         self.inner.handlers.new_consumer.call_simple(&consumer);
@@ -507,10 +524,13 @@ impl TransportGeneric for DirectTransport {
     async fn dump(&self) -> Result<Self::Dump, RequestError> {
         debug!("dump()");
 
-        if let response::Body::DirectTransportDumpResponse(data) = self.dump_impl().await? {
-            Ok(DirectTransportDump::from_fbs(*data).expect("Error parsing dump response"))
+        let response = self.dump_impl().await?;
+
+        if let response::Body::DirectTransportDumpResponse(data) = response {
+            Ok(DirectTransportDump::try_from_fbs(*data)
+                .expect("Error parsing dump response: {response:?}"))
         } else {
-            panic!("Wrong message from worker");
+            panic!("Wrong message from worker: {response:?}");
         }
     }
 
@@ -521,13 +541,13 @@ impl TransportGeneric for DirectTransport {
     async fn get_stats(&self) -> Result<Vec<Self::Stat>, RequestError> {
         debug!("get_stats()");
 
-        if let response::Body::DirectTransportGetStatsResponse(data) = self.get_stats_impl().await?
-        {
-            Ok(vec![
-                DirectTransportStat::from_fbs(*data).expect("Error parsing dump response")
-            ])
+        let response = self.get_stats_impl().await?;
+
+        if let response::Body::DirectTransportGetStatsResponse(data) = response {
+            Ok(vec![DirectTransportStat::try_from_fbs(*data)
+                .expect("Error parsing dump response: {response:?}")])
         } else {
-            panic!("Wrong message from worker");
+            panic!("Wrong message from worker: {response:?}");
         }
     }
 }
@@ -545,12 +565,20 @@ impl TransportImpl for DirectTransport {
         &self.inner.next_mid_for_consumers
     }
 
-    fn used_sctp_stream_ids(&self) -> &Mutex<IntMap<u16, bool>> {
-        &self.inner.used_sctp_stream_ids
-    }
-
     fn cname_for_producers(&self) -> &Mutex<Option<String>> {
         &self.inner.cname_for_producers
+    }
+
+    fn sctp_negotiated_max_outbound_streams(&self) -> Option<u16> {
+        None
+    }
+
+    fn used_sctp_stream_ids(&self) -> &Mutex<Vec<bool>> {
+        &USED_SCTP_STREAM_IDS
+    }
+
+    fn next_sctp_stream_id(&self) -> &Mutex<u16> {
+        &NEXT_SCTP_STREAM_ID
     }
 }
 
@@ -570,7 +598,7 @@ impl DirectTransport {
             let handlers = Arc::clone(&handlers);
 
             channel.subscribe_to_notifications(id.into(), move |notification| {
-                match Notification::from_fbs(notification) {
+                match Notification::try_from_fbs(notification) {
                     Ok(notification) => match notification {
                         Notification::Trace(trace_event_data) => {
                             handlers.trace.call_simple(&trace_event_data);
@@ -589,7 +617,6 @@ impl DirectTransport {
         };
 
         let next_mid_for_consumers = AtomicUsize::default();
-        let used_sctp_stream_ids = Mutex::new(IntMap::default());
         let cname_for_producers = Mutex::new(None);
         let inner_weak = Arc::<Mutex<Option<Weak<Inner>>>>::default();
         let on_router_close_handler = router.on_close({
@@ -606,7 +633,6 @@ impl DirectTransport {
         let inner = Arc::new(Inner {
             id,
             next_mid_for_consumers,
-            used_sctp_stream_ids,
             cname_for_producers,
             executor,
             channel,

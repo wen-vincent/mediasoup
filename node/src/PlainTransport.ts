@@ -1,144 +1,39 @@
-import * as flatbuffers from 'flatbuffers';
+import type * as flatbuffers from 'flatbuffers';
 import { Logger } from './Logger';
 import { EnhancedEventEmitter } from './enhancedEvents';
+import type {
+	PlainTransport,
+	PlainTransportDump,
+	PlainTransportStat,
+	PlainTransportEvents,
+	PlainTransportObserver,
+	PlainTransportObserverEvents,
+} from './PlainTransportTypes';
+import type { Transport, TransportTuple, SctpState } from './TransportTypes';
 import {
+	TransportImpl,
+	TransportConstructorOptions,
 	parseSctpState,
-	BaseTransportDump,
-	BaseTransportStats,
 	parseTuple,
 	parseBaseTransportDump,
 	parseBaseTransportStats,
 	parseTransportTraceEventData,
-	Transport,
-	TransportListenInfo,
-	TransportListenIp,
-	TransportTuple,
-	TransportEvents,
-	TransportObserverEvents,
-	TransportConstructorOptions,
-	SctpState,
 } from './Transport';
-import { SctpParameters, NumSctpStreams } from './SctpParameters';
+import type {
+	SctpParameters,
+	SctpNegotiatedCapabilities,
+} from './sctpParametersTypes';
+import type { SrtpParameters } from './srtpParametersTypes';
 import {
 	parseSrtpParameters,
 	serializeSrtpParameters,
-	SrtpParameters,
-	SrtpCryptoSuite,
-} from './SrtpParameters';
-import { AppData, Either } from './types';
+} from './srtpParametersFbsUtils';
+import type { AppData } from './types';
+import * as utils from './utils';
 import { Event, Notification } from './fbs/notification';
 import * as FbsRequest from './fbs/request';
 import * as FbsTransport from './fbs/transport';
 import * as FbsPlainTransport from './fbs/plain-transport';
-
-type PlainTransportListenInfo = {
-	/**
-	 * Listening info.
-	 */
-	listenInfo: TransportListenInfo;
-
-	/**
-	 * Optional listening info for RTCP.
-	 */
-	rtcpListenInfo?: TransportListenInfo;
-};
-
-type PlainTransportListenIp = {
-	/**
-	 * Listening IP address.
-	 */
-	listenIp: TransportListenIp | string;
-
-	/**
-	 * Fixed port to listen on instead of selecting automatically from Worker's port
-	 * range.
-	 */
-	port?: number;
-};
-
-type PlainTransportListen = Either<
-	PlainTransportListenInfo,
-	PlainTransportListenIp
->;
-
-export type PlainTransportOptions<
-	PlainTransportAppData extends AppData = AppData,
-> = {
-	/**
-	 * Use RTCP-mux (RTP and RTCP in the same port). Default true.
-	 */
-	rtcpMux?: boolean;
-
-	/**
-	 * Whether remote IP:port should be auto-detected based on first RTP/RTCP
-	 * packet received. If enabled, connect() method must not be called unless
-	 * SRTP is enabled. If so, it must be called with just remote SRTP parameters.
-	 * Default false.
-	 */
-	comedia?: boolean;
-
-	/**
-	 * Create a SCTP association. Default false.
-	 */
-	enableSctp?: boolean;
-
-	/**
-	 * SCTP streams number.
-	 */
-	numSctpStreams?: NumSctpStreams;
-
-	/**
-	 * Maximum allowed size for SCTP messages sent by DataProducers.
-	 * Default 262144.
-	 */
-	maxSctpMessageSize?: number;
-
-	/**
-	 * Maximum SCTP send buffer used by DataConsumers.
-	 * Default 262144.
-	 */
-	sctpSendBufferSize?: number;
-
-	/**
-	 * Enable SRTP. For this to work, connect() must be called
-	 * with remote SRTP parameters. Default false.
-	 */
-	enableSrtp?: boolean;
-
-	/**
-	 * The SRTP crypto suite to be used if enableSrtp is set. Default
-	 * 'AES_CM_128_HMAC_SHA1_80'.
-	 */
-	srtpCryptoSuite?: SrtpCryptoSuite;
-
-	/**
-	 * Custom application data.
-	 */
-	appData?: PlainTransportAppData;
-} & PlainTransportListen;
-
-export type PlainTransportStat = BaseTransportStats & {
-	type: string;
-	rtcpMux: boolean;
-	comedia: boolean;
-	tuple: TransportTuple;
-	rtcpTuple?: TransportTuple;
-};
-
-export type PlainTransportEvents = TransportEvents & {
-	tuple: [TransportTuple];
-	rtcptuple: [TransportTuple];
-	sctpstatechange: [SctpState];
-};
-
-export type PlainTransportObserver =
-	EnhancedEventEmitter<PlainTransportObserverEvents>;
-
-export type PlainTransportObserverEvents = TransportObserverEvents & {
-	tuple: [TransportTuple];
-	rtcptuple: [TransportTuple];
-	sctpstatechange: [SctpState];
-};
 
 type PlainTransportConstructorOptions<PlainTransportAppData> =
 	TransportConstructorOptions<PlainTransportAppData> & {
@@ -152,32 +47,23 @@ export type PlainTransportData = {
 	rtcpTuple?: TransportTuple;
 	sctpParameters?: SctpParameters;
 	sctpState?: SctpState;
-	srtpParameters?: SrtpParameters;
-};
-
-type PlainTransportDump = BaseTransportDump & {
-	rtcpMux: boolean;
-	comedia: boolean;
-	tuple: TransportTuple;
-	rtcpTuple?: TransportTuple;
+	sctpNegotiatedCapabilities?: SctpNegotiatedCapabilities;
 	srtpParameters?: SrtpParameters;
 };
 
 const logger = new Logger('PlainTransport');
 
-export class PlainTransport<
-	PlainTransportAppData extends AppData = AppData,
-> extends Transport<
-	PlainTransportAppData,
-	PlainTransportEvents,
-	PlainTransportObserver
-> {
+export class PlainTransportImpl<PlainTransportAppData extends AppData = AppData>
+	extends TransportImpl<
+		PlainTransportAppData,
+		PlainTransportEvents,
+		PlainTransportObserver
+	>
+	implements Transport, PlainTransport
+{
 	// PlainTransport data.
 	readonly #data: PlainTransportData;
 
-	/**
-	 * @private
-	 */
 	constructor(
 		options: PlainTransportConstructorOptions<PlainTransportAppData>
 	) {
@@ -201,58 +87,42 @@ export class PlainTransport<
 		};
 
 		this.handleWorkerNotifications();
+		this.handleListenerError();
 	}
 
-	/**
-	 * Observer.
-	 *
-	 * @override
-	 */
-	get observer(): PlainTransportObserver {
+	get type(): 'plain' {
+		return 'plain';
+	}
+
+	override get observer(): PlainTransportObserver {
 		return super.observer;
 	}
 
-	/**
-	 * Transport tuple.
-	 */
 	get tuple(): TransportTuple {
-		return this.#data.tuple;
+		return utils.clone(this.#data.tuple);
 	}
 
-	/**
-	 * Transport RTCP tuple.
-	 */
 	get rtcpTuple(): TransportTuple | undefined {
-		return this.#data.rtcpTuple;
+		return utils.clone(this.#data.rtcpTuple);
 	}
 
-	/**
-	 * SCTP parameters.
-	 */
 	get sctpParameters(): SctpParameters | undefined {
-		return this.#data.sctpParameters;
+		return utils.clone(this.#data.sctpParameters);
 	}
 
-	/**
-	 * SCTP state.
-	 */
 	get sctpState(): SctpState | undefined {
 		return this.#data.sctpState;
 	}
 
-	/**
-	 * SRTP parameters.
-	 */
-	get srtpParameters(): SrtpParameters | undefined {
-		return this.#data.srtpParameters;
+	get sctpNegotiatedCapabilities(): SctpNegotiatedCapabilities | undefined {
+		return utils.clone(this.#data.sctpNegotiatedCapabilities);
 	}
 
-	/**
-	 * Close the PlainTransport.
-	 *
-	 * @override
-	 */
-	close(): void {
+	get srtpParameters(): SrtpParameters | undefined {
+		return utils.clone(this.#data.srtpParameters);
+	}
+
+	override close(): void {
 		if (this.closed) {
 			return;
 		}
@@ -264,13 +134,7 @@ export class PlainTransport<
 		super.close();
 	}
 
-	/**
-	 * Router was closed.
-	 *
-	 * @private
-	 * @override
-	 */
-	routerClosed(): void {
+	override routerClosed(): void {
 		if (this.closed) {
 			return;
 		}
@@ -282,9 +146,6 @@ export class PlainTransport<
 		super.routerClosed();
 	}
 
-	/**
-	 * Dump Transport.
-	 */
 	async dump(): Promise<PlainTransportDump> {
 		logger.debug('dump()');
 
@@ -303,11 +164,6 @@ export class PlainTransport<
 		return parsePlainTransportDumpResponse(data);
 	}
 
-	/**
-	 * Get PlainTransport stats.
-	 *
-	 * @override
-	 */
 	async getStats(): Promise<PlainTransportStat[]> {
 		logger.debug('getStats()');
 
@@ -326,11 +182,6 @@ export class PlainTransport<
 		return [parseGetStatsResponse(data)];
 	}
 
-	/**
-	 * Provide the PlainTransport remote parameters.
-	 *
-	 * @override
-	 */
 	async connect({
 		ip,
 		port,
@@ -435,6 +286,28 @@ export class PlainTransport<
 						break;
 					}
 
+					case Event.TRANSPORT_SCTP_NEGOTIATED_CAPABILITIES: {
+						const notification =
+							new FbsTransport.SctpNegotiatedCapabilitiesNotification();
+
+						data!.body(notification);
+
+						const sctpNegotiatedCapabilities: SctpNegotiatedCapabilities = {
+							negotiatedMaxOutboundStreams: notification
+								.negotiatedCapabilities()!
+								.negotiatedMaxOutboundStreams(),
+							negotiatedMaxInboundStreams: notification
+								.negotiatedCapabilities()!
+								.negotiatedMaxInboundStreams(),
+						};
+
+						this.#data.sctpNegotiatedCapabilities = sctpNegotiatedCapabilities;
+
+						super.handleSctpNegotiatedCapabilities(sctpNegotiatedCapabilities);
+
+						break;
+					}
+
 					case Event.TRANSPORT_TRACE: {
 						const notification = new FbsTransport.TraceNotification();
 
@@ -456,6 +329,15 @@ export class PlainTransport<
 				}
 			}
 		);
+	}
+
+	private handleListenerError(): void {
+		this.on('listenererror', (eventName, error) => {
+			logger.error(
+				`event listener threw an error [eventName:${eventName}]:`,
+				error
+			);
+		});
 	}
 }
 

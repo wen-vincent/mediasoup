@@ -3,19 +3,23 @@
 
 #include "handles/TcpConnectionHandle.hpp"
 #include "DepLibUV.hpp"
-#ifdef MS_LIBURING_SUPPORTED
-#include "DepLibUring.hpp"
-#endif
 #include "Logger.hpp"
 #include "MediaSoupErrors.hpp"
 #include "Utils.hpp"
+#include <array>
+#include <cstdlib> // std::abort()
 #include <cstring> // std::memcpy()
+#include <exception>
 
 /* Static methods for UV callbacks. */
 
-inline static void onAlloc(uv_handle_t* handle, size_t suggestedSize, uv_buf_t* buf)
+// libuv imposes the callback signature.
+// NOLINTNEXTLINE(misc-const-correctness)
+static void onAlloc(uv_handle_t* handle, size_t suggestedSize, uv_buf_t* buf)
 {
-	auto* connection = static_cast<TcpConnectionHandle*>(handle->data);
+	MS_TRACE();
+
+	auto* const connection = static_cast<TcpConnectionHandle*>(handle->data);
 
 	if (connection)
 	{
@@ -23,9 +27,13 @@ inline static void onAlloc(uv_handle_t* handle, size_t suggestedSize, uv_buf_t* 
 	}
 }
 
-inline static void onRead(uv_stream_t* handle, ssize_t nread, const uv_buf_t* buf)
+// libuv imposes the callback signature.
+// NOLINTNEXTLINE(misc-const-correctness)
+static void onRead(uv_stream_t* handle, ssize_t nread, const uv_buf_t* buf)
 {
-	auto* connection = static_cast<TcpConnectionHandle*>(handle->data);
+	MS_TRACE();
+
+	auto* const connection = static_cast<TcpConnectionHandle*>(handle->data);
 
 	if (connection)
 	{
@@ -33,32 +41,41 @@ inline static void onRead(uv_stream_t* handle, ssize_t nread, const uv_buf_t* bu
 	}
 }
 
-inline static void onWrite(uv_write_t* req, int status)
+// libuv imposes the callback signature.
+// NOLINTNEXTLINE(misc-const-correctness)
+static void onWrite(uv_write_t* req, int status)
 {
-	auto* writeData  = static_cast<TcpConnectionHandle::UvWriteData*>(req->data);
-	auto* handle     = req->handle;
-	auto* connection = static_cast<TcpConnectionHandle*>(handle->data);
-	const auto* cb   = writeData->cb;
+	MS_TRACE();
+
+	const auto* const writeData     = static_cast<TcpConnectionHandle::UvWriteData*>(req->data);
+	const uv_stream_t* const handle = req->handle;
+	auto* const connection          = static_cast<TcpConnectionHandle*>(handle->data);
 
 	if (connection)
 	{
-		connection->OnUvWrite(status, cb);
+		connection->OnUvWrite(status, writeData->cb);
 	}
 
-	// Delete the UvWriteData struct and the cb.
+	// Delete the UvWriteData struct (it will delete the store too).
 	delete writeData;
 }
 
-// NOTE: We have different onCloseXxx() callbacks to avoid an ASAN warning by
+// NOTE: We have different `onCloseXxx()` callbacks to avoid an ASAN warning by
 // ensuring that we call `delete xxx` with same type as `new xxx` before.
-inline static void onCloseTcp(uv_handle_t* handle)
+static void onCloseTcp(uv_handle_t* handle)
 {
+	MS_TRACE();
+
 	delete reinterpret_cast<uv_tcp_t*>(handle);
 }
 
-inline static void onShutdown(uv_shutdown_t* req, int /*status*/)
+// libuv imposes the callback signature.
+// NOLINTNEXTLINE(misc-const-correctness)
+static void onShutdown(uv_shutdown_t* req, int /*status*/)
 {
-	auto* handle = req->handle;
+	MS_TRACE();
+
+	uv_stream_t* const handle = req->handle;
 
 	delete req;
 
@@ -76,7 +93,7 @@ TcpConnectionHandle::TcpConnectionHandle(size_t bufferSize)
 
 	this->uvHandle->data = static_cast<void*>(this);
 
-	// NOTE: Don't allocate the buffer here. Instead wait for the first uv_alloc_cb().
+	// NOTE: Don't allocate the buffer here. Instead wait for the first `uv_alloc_cb()`.
 }
 
 TcpConnectionHandle::~TcpConnectionHandle()
@@ -85,7 +102,16 @@ TcpConnectionHandle::~TcpConnectionHandle()
 
 	if (!this->closed)
 	{
-		InternalClose();
+		try
+		{
+			InternalClose();
+		}
+		// NOTE: `MS_ABORT()` throws in the lib build, and an exception cannot leave
+		// a destructor.
+		catch (const std::exception&)
+		{
+			std::abort();
+		}
 	}
 
 	delete[] this->buffer;
@@ -105,19 +131,21 @@ void TcpConnectionHandle::TriggerClose()
 	this->listener->OnTcpConnectionClosed(this);
 }
 
-void TcpConnectionHandle::Dump() const
+void TcpConnectionHandle::Dump(int indentation) const
 {
-	MS_DUMP("<TcpConnectionHandle>");
-	MS_DUMP("  localIp: %s", this->localIp.c_str());
-	MS_DUMP("  localPort: %" PRIu16, static_cast<uint16_t>(this->localPort));
-	MS_DUMP("  remoteIp: %s", this->peerIp.c_str());
-	MS_DUMP("  remotePort: %" PRIu16, static_cast<uint16_t>(this->peerPort));
-	MS_DUMP("  closed: %s", this->closed ? "yes" : "no");
-	MS_DUMP("</TcpConnectionHandle>");
+	MS_TRACE();
+
+	MS_DUMP_CLEAN(indentation, "<TcpConnectionHandle>");
+	MS_DUMP_CLEAN(indentation, "  local IP: %s", this->localIp.c_str());
+	MS_DUMP_CLEAN(indentation, "  local port: %" PRIu16, static_cast<uint16_t>(this->localPort));
+	MS_DUMP_CLEAN(indentation, "  remote IP: %s", this->peerIp.c_str());
+	MS_DUMP_CLEAN(indentation, "  remote port: %" PRIu16, static_cast<uint16_t>(this->peerPort));
+	MS_DUMP_CLEAN(indentation, "  closed: %s", this->closed ? "yes" : "no");
+	MS_DUMP_CLEAN(indentation, "</TcpConnectionHandle>");
 }
 
 void TcpConnectionHandle::Setup(
-  Listener* listener, struct sockaddr_storage* localAddr, const std::string& localIp, uint16_t localPort)
+  Listener* listener, sockaddr_storage* localAddr, const std::string& localIp, uint16_t localPort)
 {
 	MS_TRACE();
 
@@ -141,51 +169,38 @@ void TcpConnectionHandle::Setup(
 	this->localPort = localPort;
 }
 
-void TcpConnectionHandle::Start()
+bool TcpConnectionHandle::Start() noexcept
 {
 	MS_TRACE();
 
 	if (this->closed)
 	{
-		return;
+		return false;
 	}
 
-	// NOLINTNEXTLINE(misc-const-correctness)
-	int err = uv_read_start(
+	const int err = uv_read_start(
 	  reinterpret_cast<uv_stream_t*>(this->uvHandle),
 	  static_cast<uv_alloc_cb>(onAlloc),
 	  static_cast<uv_read_cb>(onRead));
 
 	if (err != 0)
 	{
-		MS_THROW_ERROR("uv_read_start() failed: %s", uv_strerror(err));
+		MS_ERROR("uv_read_start() failed: %s", uv_strerror(err));
+
+		return false;
 	}
 
 	// Get the peer address.
 	if (!SetPeerAddress())
 	{
-		MS_THROW_ERROR("error setting peer IP and port");
+		return false;
 	}
 
-#ifdef MS_LIBURING_SUPPORTED
-	if (DepLibUring::IsEnabled())
-	{
-		err = uv_fileno(reinterpret_cast<uv_handle_t*>(this->uvHandle), std::addressof(this->fd));
-
-		if (err != 0)
-		{
-			MS_THROW_ERROR("uv_fileno() failed: %s", uv_strerror(err));
-		}
-	}
-#endif
+	return true;
 }
 
 void TcpConnectionHandle::Write(
-  const uint8_t* data1,
-  size_t len1,
-  const uint8_t* data2,
-  size_t len2,
-  TcpConnectionHandle::onSendCallback* cb)
+  const uint8_t* data1, size_t len1, const uint8_t* data2, size_t len2, onSendCallback cb)
 {
 	MS_TRACE();
 
@@ -193,8 +208,7 @@ void TcpConnectionHandle::Write(
 	{
 		if (cb)
 		{
-			(*cb)(false);
-			delete cb;
+			cb(false);
 		}
 
 		return;
@@ -204,66 +218,37 @@ void TcpConnectionHandle::Write(
 	{
 		if (cb)
 		{
-			(*cb)(false);
-			delete cb;
+			cb(false);
 		}
 
 		return;
 	}
 
-#ifdef MS_LIBURING_SUPPORTED
-	if (DepLibUring::IsEnabled())
-	{
-		if (!DepLibUring::IsActive())
-		{
-			goto write_libuv;
-		}
-
-		// Prepare the data to be sent.
-		// NOTE: If all SQEs are currently in use or no UserData entry is available we'll
-		// fall back to libuv.
-		auto prepared = DepLibUring::PrepareWrite(this->fd, data1, len1, data2, len2, cb);
-
-		if (!prepared)
-		{
-			MS_DEBUG_DEV("cannot write via liburing, fallback to libuv");
-
-			goto write_libuv;
-		}
-
-		return;
-	}
-
-write_libuv:
-#endif
-
-	// First try uv_try_write(). In case it can not directly write all the given
-	// data then build a uv_req_t and use uv_write().
+	// First try `uv_try_write()`. In case it can not directly write all the given
+	// data then build a `uv_req_t` and use `uv_write()`.
 
 	const size_t totalLen = len1 + len2;
-	uv_buf_t buffers[2];
-	int written{ 0 };
-	int err;
+	const std::array<uv_buf_t, 2> buffers{
+		uv_buf_init(reinterpret_cast<char*>(const_cast<uint8_t*>(data1)), len1),
+		uv_buf_init(reinterpret_cast<char*>(const_cast<uint8_t*>(data2)), len2)
+	};
 
-	buffers[0] = uv_buf_init(reinterpret_cast<char*>(const_cast<uint8_t*>(data1)), len1);
-	buffers[1] = uv_buf_init(reinterpret_cast<char*>(const_cast<uint8_t*>(data2)), len2);
-	written    = uv_try_write(reinterpret_cast<uv_stream_t*>(this->uvHandle), buffers, 2);
+	int written = uv_try_write(reinterpret_cast<uv_stream_t*>(this->uvHandle), buffers.data(), 2);
 
 	// All the data was written. Done.
-	if (written == static_cast<int>(totalLen))
+	if (std::cmp_equal(written, totalLen))
 	{
 		// Update sent bytes.
 		this->sentBytes += written;
 
 		if (cb)
 		{
-			(*cb)(true);
-			delete cb;
+			cb(true);
 		}
 
 		return;
 	}
-	// Cannot write any data at first time. Use uv_write().
+	// Cannot write any data at first time. Use `uv_write()`.
 	else if (written == UV_EAGAIN || written == UV_ENOSYS)
 	{
 		// Set written to 0 so pendingLen can be properly calculated.
@@ -278,13 +263,17 @@ write_libuv:
 		written = 0;
 	}
 
+	// Update sent bytes with the data that `uv_try_write()` already wrote.
+	this->sentBytes += written;
+
 	const size_t pendingLen = totalLen - written;
-	auto* writeData         = new UvWriteData(pendingLen);
+
+	auto* const writeData = new UvWriteData(pendingLen);
 
 	writeData->req.data = static_cast<void*>(writeData);
 
 	// If the first buffer was not entirely written then splice it.
-	if (static_cast<size_t>(written) < len1)
+	if (std::cmp_less(written, len1))
 	{
 		std::memcpy(
 		  writeData->store, data1 + static_cast<size_t>(written), len1 - static_cast<size_t>(written));
@@ -299,14 +288,14 @@ write_libuv:
 		  len2 - (static_cast<size_t>(written) - len1));
 	}
 
-	writeData->cb = cb;
+	writeData->cb = std::move(cb);
 
 	const uv_buf_t buffer = uv_buf_init(reinterpret_cast<char*>(writeData->store), pendingLen);
 
-	err = uv_write(
-	  &writeData->req,
+	const int err = uv_write(
+	  std::addressof(writeData->req),
 	  reinterpret_cast<uv_stream_t*>(this->uvHandle),
-	  &buffer,
+	  std::addressof(buffer),
 	  1,
 	  static_cast<uv_write_cb>(onWrite));
 
@@ -314,12 +303,12 @@ write_libuv:
 	{
 		MS_WARN_DEV("uv_write() failed: %s", uv_strerror(err));
 
-		if (cb)
+		if (writeData->cb)
 		{
-			(*cb)(false);
+			writeData->cb(false);
 		}
 
-		// Delete the UvWriteData struct (it will delete the store and cb too).
+		// Delete the UvWriteData struct (it will delete the store too).
 		delete writeData;
 	}
 	else
@@ -351,7 +340,13 @@ void TcpConnectionHandle::InternalClose()
 
 	this->closed = true;
 
-	// Tell the UV handle that the TcpConnectionHandle has been closed.
+	// There is no UV handle if `Setup()` failed.
+	if (!this->uvHandle)
+	{
+		return;
+	}
+
+	// Tell the UV handle that the `TcpConnectionHandle` has been closed.
 	this->uvHandle->data = nullptr;
 
 	// Don't read more.
@@ -365,12 +360,14 @@ void TcpConnectionHandle::InternalClose()
 	// If there is no error and the peer didn't close its connection side then close gracefully.
 	if (!this->hasError && !this->isClosedByPeer)
 	{
-		// Use uv_shutdown() so pending data to be written will be sent to the peer
+		// Use `uv_shutdown()` so pending data to be written will be sent to the peer
 		// before closing.
-		auto* req = new uv_shutdown_t;
+		auto* const req = new uv_shutdown_t;
+
 		req->data = static_cast<void*>(this);
-		err       = uv_shutdown(
-      req, reinterpret_cast<uv_stream_t*>(this->uvHandle), static_cast<uv_shutdown_cb>(onShutdown));
+
+		err = uv_shutdown(
+		  req, reinterpret_cast<uv_stream_t*>(this->uvHandle), static_cast<uv_shutdown_cb>(onShutdown));
 
 		if (err != 0)
 		{
@@ -388,14 +385,18 @@ bool TcpConnectionHandle::SetPeerAddress()
 {
 	MS_TRACE();
 
-	int err;
 	int len = sizeof(this->peerAddr);
 
-	err = uv_tcp_getpeername(this->uvHandle, reinterpret_cast<struct sockaddr*>(&this->peerAddr), &len);
+	// NOTE: `uv_tcp_getpeername()` fails if the socket is not connected. This is
+	// a legitimate scenario since at the time `uv_accept()` was called it may
+	// happen that the peer sent a TCP RST already. In fact, this is the proper
+	// and only way to check whether the socket remains connected now.
+	const int err = uv_tcp_getpeername(
+	  this->uvHandle, reinterpret_cast<sockaddr*>(std::addressof(this->peerAddr)), std::addressof(len));
 
 	if (err != 0)
 	{
-		MS_ERROR("uv_tcp_getpeername() failed: %s", uv_strerror(err));
+		MS_DEBUG_DEV("uv_tcp_getpeername() failed: %s", uv_strerror(err));
 
 		return false;
 	}
@@ -403,7 +404,10 @@ bool TcpConnectionHandle::SetPeerAddress()
 	int family;
 
 	Utils::IP::GetAddressInfo(
-	  reinterpret_cast<const struct sockaddr*>(&this->peerAddr), family, this->peerIp, this->peerPort);
+	  reinterpret_cast<const sockaddr*>(std::addressof(this->peerAddr)),
+	  family,
+	  this->peerIp,
+	  this->peerPort);
 
 	return true;
 }
@@ -412,7 +416,8 @@ inline void TcpConnectionHandle::OnUvReadAlloc(size_t /*suggestedSize*/, uv_buf_
 {
 	MS_TRACE();
 
-	// If this is the first call to onUvReadAlloc() then allocate the receiving buffer now.
+	// If this is the first call to `OnUvReadAlloc()` then allocate the receiving
+	// buffer now.
 	if (!this->buffer)
 	{
 		this->buffer = new uint8_t[this->bufferSize];
@@ -483,17 +488,15 @@ inline void TcpConnectionHandle::OnUvRead(ssize_t nread, const uv_buf_t* /*buf*/
 	}
 }
 
-inline void TcpConnectionHandle::OnUvWrite(int status, TcpConnectionHandle::onSendCallback* cb)
+inline void TcpConnectionHandle::OnUvWrite(int status, const onSendCallback& cb)
 {
 	MS_TRACE();
-
-	// NOTE: Do not delete cb here since it will be delete in onWrite() above.
 
 	if (status == 0)
 	{
 		if (cb)
 		{
-			(*cb)(true);
+			cb(true);
 		}
 	}
 	else
@@ -507,7 +510,7 @@ inline void TcpConnectionHandle::OnUvWrite(int status, TcpConnectionHandle::onSe
 
 		if (cb)
 		{
-			(*cb)(false);
+			cb(false);
 		}
 
 		InternalClose();

@@ -1,5 +1,6 @@
 use super::*;
-use crate::rtp_parameters::{MimeTypeAudio, RtpHeaderExtension};
+use mediasoup_types::rtp_parameters::{MimeTypeAudio, RtpHeaderExtension};
+use mediasoup_types::scalability_modes::ScalabilityMode;
 use std::iter;
 
 #[test]
@@ -124,15 +125,17 @@ fn generate_router_rtp_capabilities_unsupported() {
 fn generate_router_rtp_capabilities_too_many_codecs() {
     assert!(matches!(
         generate_router_rtp_capabilities(
-            iter::repeat(RtpCodecCapability::Audio {
-                mime_type: MimeTypeAudio::Opus,
-                preferred_payload_type: None,
-                clock_rate: NonZeroU32::new(48000).unwrap(),
-                channels: NonZeroU8::new(2).unwrap(),
-                parameters: RtpCodecParametersParameters::default(),
-                rtcp_feedback: vec![],
-            })
-            .take(100)
+            iter::repeat_n(
+                RtpCodecCapability::Audio {
+                    mime_type: MimeTypeAudio::Opus,
+                    preferred_payload_type: None,
+                    clock_rate: NonZeroU32::new(48000).unwrap(),
+                    channels: NonZeroU8::new(2).unwrap(),
+                    parameters: RtpCodecParametersParameters::default(),
+                    rtcp_feedback: vec![],
+                },
+                100
+            )
             .collect::<Vec<_>>()
         ),
         Err(RtpCapabilitiesError::CannotAllocate)
@@ -235,6 +238,7 @@ fn get_producer_rtp_parameters_mapping_get_consumable_rtp_parameters_get_consume
             cname: Some("qwerty1234".to_string()),
             ..RtcpParameters::default()
         },
+        msid: None,
     };
 
     let rtp_mapping =
@@ -428,22 +432,15 @@ fn get_producer_rtp_parameters_mapping_get_consumable_rtp_parameters_get_consume
             },
             RtpHeaderExtension {
                 kind: MediaKind::Audio,
-                uri: RtpHeaderExtensionUri::AudioLevel,
-                preferred_id: 8,
+                uri: RtpHeaderExtensionUri::SsrcAudioLevel,
+                preferred_id: 6,
                 preferred_encrypt: false,
                 direction: RtpHeaderExtensionDirection::SendRecv,
             },
             RtpHeaderExtension {
                 kind: MediaKind::Video,
                 uri: RtpHeaderExtensionUri::VideoOrientation,
-                preferred_id: 11,
-                preferred_encrypt: false,
-                direction: RtpHeaderExtensionDirection::SendRecv,
-            },
-            RtpHeaderExtension {
-                kind: MediaKind::Video,
-                uri: RtpHeaderExtensionUri::TimeOffset,
-                preferred_id: 12,
+                preferred_id: 8,
                 preferred_encrypt: false,
                 direction: RtpHeaderExtensionDirection::SendRecv,
             },
@@ -455,6 +452,7 @@ fn get_producer_rtp_parameters_mapping_get_consumable_rtp_parameters_get_consume
         &remote_rtp_capabilities,
         false,
         true,
+        false,
     )
     .expect("Failed to get consumer RTP parameters");
 
@@ -526,12 +524,7 @@ fn get_producer_rtp_parameters_mapping_get_consumable_rtp_parameters_get_consume
             },
             RtpHeaderExtensionParameters {
                 uri: RtpHeaderExtensionUri::VideoOrientation,
-                id: 11,
-                encrypt: false,
-            },
-            RtpHeaderExtensionParameters {
-                uri: RtpHeaderExtensionUri::TimeOffset,
-                id: 12,
+                id: 8,
                 encrypt: false,
             },
         ],
@@ -547,6 +540,16 @@ fn get_producer_rtp_parameters_mapping_get_consumable_rtp_parameters_get_consume
 
     let pipe_consumer_rtp_parameters =
         get_pipe_consumer_rtp_parameters(&consumable_rtp_parameters, false);
+
+    // The Dependency-Descriptor header extension is not added since this Producer did not
+    // negotiate it, so there is none to forward.
+    assert!(!pipe_consumer_rtp_parameters.header_extensions.contains(
+        &RtpHeaderExtensionParameters {
+            uri: RtpHeaderExtensionUri::DependencyDescriptor,
+            id: 7,
+            encrypt: false,
+        }
+    ));
 
     assert_eq!(
         pipe_consumer_rtp_parameters.codecs,
@@ -696,10 +699,61 @@ fn get_producer_rtp_parameters_mapping_unsupported() {
             cname: Some("qwerty1234".to_string()),
             ..RtcpParameters::default()
         },
+        msid: None,
     };
 
     assert!(matches!(
         get_producer_rtp_parameters_mapping(&rtp_parameters, &router_rtp_capabilities),
         Err(RtpParametersMappingError::UnsupportedCodec { .. }),
+    ));
+}
+
+#[test]
+fn get_producer_rtp_parameters_mapping_rtx_apt_is_not_media_codec() {
+    let media_codecs = vec![RtpCodecCapability::Video {
+        mime_type: MimeTypeVideo::Vp8,
+        preferred_payload_type: None,
+        clock_rate: NonZeroU32::new(90000).unwrap(),
+        parameters: RtpCodecParametersParameters::default(),
+        rtcp_feedback: vec![],
+    }];
+
+    let router_rtp_capabilities = generate_router_rtp_capabilities(media_codecs)
+        .expect("Failed to generate router RTP capabilities");
+
+    // The `apt` parameter of the RTX codec is its own payload type, which is not a media codec.
+    let rtp_parameters = RtpParameters {
+        mid: None,
+        codecs: vec![
+            RtpCodecParameters::Video {
+                mime_type: MimeTypeVideo::Vp8,
+                payload_type: 111,
+                clock_rate: NonZeroU32::new(90000).unwrap(),
+                parameters: RtpCodecParametersParameters::default(),
+                rtcp_feedback: vec![],
+            },
+            RtpCodecParameters::Video {
+                mime_type: MimeTypeVideo::Rtx,
+                payload_type: 112,
+                clock_rate: NonZeroU32::new(90000).unwrap(),
+                parameters: RtpCodecParametersParameters::from([("apt", 112_u32.into())]),
+                rtcp_feedback: vec![],
+            },
+        ],
+        header_extensions: vec![],
+        encodings: vec![RtpEncodingParameters {
+            ssrc: Some(11111111),
+            ..RtpEncodingParameters::default()
+        }],
+        rtcp: RtcpParameters {
+            cname: Some("qwerty1234".to_string()),
+            ..RtcpParameters::default()
+        },
+        msid: None,
+    };
+
+    assert!(matches!(
+        get_producer_rtp_parameters_mapping(&rtp_parameters, &router_rtp_capabilities),
+        Err(RtpParametersMappingError::MissingMediaCodecForRtx { payload_type: 112 }),
     ));
 }

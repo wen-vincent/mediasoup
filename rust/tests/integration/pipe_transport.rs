@@ -1,8 +1,8 @@
 use futures_lite::future;
 use mediasoup::consumer::{ConsumerOptions, ConsumerScore, ConsumerType};
 use mediasoup::data_consumer::{DataConsumerOptions, DataConsumerType};
-use mediasoup::data_producer::{DataProducerOptions, DataProducerType};
-use mediasoup::data_structures::{AppData, ListenInfo, Protocol};
+use mediasoup::data_producer::{DataProducer, DataProducerOptions, DataProducerType};
+use mediasoup::direct_transport::DirectTransportOptions;
 use mediasoup::pipe_transport::{PipeTransportOptions, PipeTransportRemoteParameters};
 use mediasoup::prelude::*;
 use mediasoup::producer::ProducerOptions;
@@ -10,22 +10,23 @@ use mediasoup::router::{
     PipeDataProducerToRouterPair, PipeProducerToRouterPair, PipeToRouterOptions, Router,
     RouterOptions,
 };
-use mediasoup::rtp_parameters::{
-    MediaKind, MimeTypeAudio, MimeTypeVideo, RtcpFeedback, RtcpParameters, RtpCapabilities,
-    RtpCodecCapability, RtpCodecParameters, RtpCodecParametersParameters, RtpEncodingParameters,
-    RtpHeaderExtension, RtpHeaderExtensionDirection, RtpHeaderExtensionParameters,
-    RtpHeaderExtensionUri, RtpParameters,
-};
-use mediasoup::sctp_parameters::SctpStreamParameters;
-use mediasoup::srtp_parameters::{SrtpCryptoSuite, SrtpParameters};
-use mediasoup::transport::ProduceError;
 use mediasoup::webrtc_transport::{
     WebRtcTransport, WebRtcTransportListenInfos, WebRtcTransportOptions,
 };
 use mediasoup::worker::{RequestError, Worker, WorkerSettings};
 use mediasoup::worker_manager::WorkerManager;
+use mediasoup_types::data_structures::{AppData, ListenInfo, Protocol, WebRtcMessage};
+use mediasoup_types::rtp_parameters::{
+    MediaKind, MimeTypeAudio, MimeTypeVideo, RtcpFeedback, RtcpParameters, RtpCapabilities,
+    RtpCodecCapability, RtpCodecParameters, RtpCodecParametersParameters, RtpEncodingParameters,
+    RtpHeaderExtension, RtpHeaderExtensionDirection, RtpHeaderExtensionParameters,
+    RtpHeaderExtensionUri, RtpParameters,
+};
+use mediasoup_types::sctp_parameters::SctpStreamParameters;
+use mediasoup_types::srtp_parameters::{SrtpCryptoSuite, SrtpParameters};
 use parking_lot::Mutex;
 use portpicker::pick_unused_port;
+use std::borrow::Cow;
 use std::env;
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::{NonZeroU32, NonZeroU8};
@@ -83,6 +84,7 @@ fn audio_producer_options() -> ProducerOptions {
                 cname: Some("FOOBAR".to_string()),
                 ..RtcpParameters::default()
             },
+            msid: None,
         },
     );
 
@@ -142,12 +144,73 @@ fn video_producer_options() -> ProducerOptions {
                 cname: Some("FOOBAR".to_string()),
                 ..RtcpParameters::default()
             },
+            msid: Some("aaaa-bbbb".to_string()),
         },
     );
 
     options.app_data = AppData::new(CustomAppData { _foo: "bar2" });
 
     options
+}
+
+fn video_producer_options_with_abs_capture_time() -> ProducerOptions {
+    ProducerOptions::new(
+        MediaKind::Video,
+        RtpParameters {
+            mid: Some("VIDEO2".to_string()),
+            codecs: vec![RtpCodecParameters::Video {
+                mime_type: MimeTypeVideo::Vp8,
+                payload_type: 112,
+                clock_rate: NonZeroU32::new(90000).unwrap(),
+                parameters: RtpCodecParametersParameters::default(),
+                rtcp_feedback: vec![],
+            }],
+            header_extensions: vec![RtpHeaderExtensionParameters {
+                uri: RtpHeaderExtensionUri::AbsCaptureTime,
+                id: 11,
+                encrypt: false,
+            }],
+            encodings: vec![RtpEncodingParameters {
+                ssrc: Some(44444444),
+                ..RtpEncodingParameters::default()
+            }],
+            rtcp: RtcpParameters {
+                cname: Some("FOOBAR".to_string()),
+                ..RtcpParameters::default()
+            },
+            msid: None,
+        },
+    )
+}
+
+fn video_producer_options_with_dependency_descriptor() -> ProducerOptions {
+    ProducerOptions::new(
+        MediaKind::Video,
+        RtpParameters {
+            mid: Some("VIDEO3".to_string()),
+            codecs: vec![RtpCodecParameters::Video {
+                mime_type: MimeTypeVideo::Vp8,
+                payload_type: 112,
+                clock_rate: NonZeroU32::new(90000).unwrap(),
+                parameters: RtpCodecParametersParameters::default(),
+                rtcp_feedback: vec![],
+            }],
+            header_extensions: vec![RtpHeaderExtensionParameters {
+                uri: RtpHeaderExtensionUri::DependencyDescriptor,
+                id: 12,
+                encrypt: false,
+            }],
+            encodings: vec![RtpEncodingParameters {
+                ssrc: Some(55555555),
+                ..RtpEncodingParameters::default()
+            }],
+            rtcp: RtcpParameters {
+                cname: Some("FOOBAR".to_string()),
+                ..RtcpParameters::default()
+            },
+            msid: None,
+        },
+    )
 }
 
 fn data_producer_options() -> DataProducerOptions {
@@ -208,13 +271,121 @@ fn consumer_device_capabilities() -> RtpCapabilities {
             },
             RtpHeaderExtension {
                 kind: MediaKind::Audio,
-                uri: RtpHeaderExtensionUri::AudioLevel,
-                preferred_id: 10,
+                uri: RtpHeaderExtensionUri::SsrcAudioLevel,
+                preferred_id: 6,
                 preferred_encrypt: false,
                 direction: RtpHeaderExtensionDirection::default(),
             },
         ],
     }
+}
+
+#[test]
+fn pipe_transport_removes_bwe_stuff() {
+    future::block_on(async move {
+        let (_worker1, _worker2, router1, _router2, _transport1, _transport2) = init().await;
+
+        let transport = router1
+            .create_pipe_transport(PipeTransportOptions::new(ListenInfo {
+                protocol: Protocol::Udp,
+                ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                announced_address: None,
+                expose_internal_ip: false,
+                port: None,
+                port_range: None,
+                flags: None,
+                send_buffer_size: None,
+                recv_buffer_size: None,
+            }))
+            .await
+            .expect("Failed to create pipe transport");
+
+        let producer = transport
+            .produce(ProducerOptions::new(
+                MediaKind::Video,
+                RtpParameters {
+                    mid: Some("VIDEO".to_string()),
+                    codecs: vec![RtpCodecParameters::Video {
+                        mime_type: MimeTypeVideo::Vp8,
+                        payload_type: 112,
+                        clock_rate: NonZeroU32::new(90000).unwrap(),
+                        parameters: RtpCodecParametersParameters::default(),
+                        rtcp_feedback: vec![
+                            RtcpFeedback::NackPli,
+                            RtcpFeedback::GoogRemb,
+                            RtcpFeedback::TransportCc,
+                        ],
+                    }],
+                    header_extensions: vec![
+                        RtpHeaderExtensionParameters {
+                            uri: RtpHeaderExtensionUri::AbsSendTime,
+                            id: 4,
+                            encrypt: false,
+                        },
+                        RtpHeaderExtensionParameters {
+                            uri: RtpHeaderExtensionUri::TransportWideCcDraft01,
+                            id: 5,
+                            encrypt: false,
+                        },
+                        RtpHeaderExtensionParameters {
+                            uri: RtpHeaderExtensionUri::VideoOrientation,
+                            id: 13,
+                            encrypt: false,
+                        },
+                    ],
+                    encodings: vec![RtpEncodingParameters {
+                        ssrc: Some(22222222),
+                        ..RtpEncodingParameters::default()
+                    }],
+                    rtcp: RtcpParameters {
+                        cname: Some("video-1".to_string()),
+                        ..RtcpParameters::default()
+                    },
+                    msid: None,
+                },
+            ))
+            .await
+            .expect("Failed to produce video");
+
+        assert_eq!(
+            producer
+                .rtp_parameters()
+                .header_extensions
+                .iter()
+                .map(|ext| ext.uri)
+                .collect::<Vec<_>>(),
+            vec![RtpHeaderExtensionUri::VideoOrientation],
+        );
+
+        assert_eq!(
+            producer.rtp_parameters().codecs[0].rtcp_feedback(),
+            &vec![RtcpFeedback::NackPli],
+        );
+
+        let consumer = transport
+            .consume(ConsumerOptions::new(
+                producer.id(),
+                RtpCapabilities::default(),
+            ))
+            .await
+            .expect("Failed to consume video");
+
+        for header_extension in &consumer.rtp_parameters().header_extensions {
+            assert!(!matches!(
+                header_extension.uri,
+                RtpHeaderExtensionUri::AbsSendTime | RtpHeaderExtensionUri::TransportWideCcDraft01
+            ));
+        }
+
+        for codec in &consumer.rtp_parameters().codecs {
+            for fb in codec.rtcp_feedback() {
+                assert!(!matches!(
+                    fb,
+                    RtcpFeedback::GoogRemb | RtcpFeedback::TransportCc
+                ));
+            }
+        }
+    });
 }
 
 async fn init() -> (
@@ -260,6 +431,7 @@ async fn init() -> (
             protocol: Protocol::Udp,
             ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             announced_address: None,
+            expose_internal_ip: false,
             port: None,
             port_range: None,
             flags: None,
@@ -292,8 +464,8 @@ fn pipe_to_router_succeeds_with_audio() {
             .expect("Failed to produce audio");
 
         let PipeProducerToRouterPair {
-            pipe_consumer,
             pipe_producer,
+            pipe_consumer,
         } = router1
             .pipe_producer_to_router(
                 audio_producer.id(),
@@ -342,20 +514,20 @@ fn pipe_to_router_succeeds_with_audio() {
             pipe_consumer.rtp_parameters().header_extensions,
             vec![
                 RtpHeaderExtensionParameters {
-                    uri: RtpHeaderExtensionUri::AudioLevel,
-                    id: 10,
-                    encrypt: false,
-                },
-                RtpHeaderExtensionParameters {
-                    uri: RtpHeaderExtensionUri::AbsCaptureTime,
-                    id: 13,
+                    uri: RtpHeaderExtensionUri::SsrcAudioLevel,
+                    id: 6,
                     encrypt: false,
                 },
                 RtpHeaderExtensionParameters {
                     uri: RtpHeaderExtensionUri::PlayoutDelay,
-                    id: 14,
+                    id: 10,
                     encrypt: false,
-                }
+                },
+                RtpHeaderExtensionParameters {
+                    uri: RtpHeaderExtensionUri::MediasoupPacketId,
+                    id: 11,
+                    encrypt: false,
+                },
             ],
         );
         assert_eq!(pipe_consumer.r#type(), ConsumerType::Pipe);
@@ -392,18 +564,18 @@ fn pipe_to_router_succeeds_with_audio() {
             pipe_producer.rtp_parameters().header_extensions,
             vec![
                 RtpHeaderExtensionParameters {
-                    uri: RtpHeaderExtensionUri::AudioLevel,
-                    id: 10,
-                    encrypt: false,
-                },
-                RtpHeaderExtensionParameters {
-                    uri: RtpHeaderExtensionUri::AbsCaptureTime,
-                    id: 13,
+                    uri: RtpHeaderExtensionUri::SsrcAudioLevel,
+                    id: 6,
                     encrypt: false,
                 },
                 RtpHeaderExtensionParameters {
                     uri: RtpHeaderExtensionUri::PlayoutDelay,
-                    id: 14,
+                    id: 10,
+                    encrypt: false,
+                },
+                RtpHeaderExtensionParameters {
+                    uri: RtpHeaderExtensionUri::MediasoupPacketId,
+                    id: 11,
                     encrypt: false,
                 },
             ],
@@ -442,8 +614,8 @@ fn pipe_to_router_succeeds_with_video() {
             .expect("Failed to pause video producer");
 
         let PipeProducerToRouterPair {
-            pipe_consumer,
             pipe_producer,
+            pipe_consumer,
         } = router1
             .pipe_producer_to_router(
                 video_producer.id(),
@@ -483,35 +655,19 @@ fn pipe_to_router_succeeds_with_video() {
         assert_eq!(
             pipe_consumer.rtp_parameters().header_extensions,
             vec![
-                // NOTE: Remove this once framemarking draft becomes RFC.
-                RtpHeaderExtensionParameters {
-                    uri: RtpHeaderExtensionUri::FrameMarkingDraft07,
-                    id: 6,
-                    encrypt: false,
-                },
-                RtpHeaderExtensionParameters {
-                    uri: RtpHeaderExtensionUri::FrameMarking,
-                    id: 7,
-                    encrypt: false,
-                },
                 RtpHeaderExtensionParameters {
                     uri: RtpHeaderExtensionUri::VideoOrientation,
-                    id: 11,
-                    encrypt: false,
-                },
-                RtpHeaderExtensionParameters {
-                    uri: RtpHeaderExtensionUri::TimeOffset,
-                    id: 12,
-                    encrypt: false,
-                },
-                RtpHeaderExtensionParameters {
-                    uri: RtpHeaderExtensionUri::AbsCaptureTime,
-                    id: 13,
+                    id: 8,
                     encrypt: false,
                 },
                 RtpHeaderExtensionParameters {
                     uri: RtpHeaderExtensionUri::PlayoutDelay,
-                    id: 14,
+                    id: 10,
+                    encrypt: false,
+                },
+                RtpHeaderExtensionParameters {
+                    uri: RtpHeaderExtensionUri::MediasoupPacketId,
+                    id: 11,
                     encrypt: false,
                 },
             ],
@@ -545,35 +701,19 @@ fn pipe_to_router_succeeds_with_video() {
         assert_eq!(
             pipe_consumer.rtp_parameters().header_extensions,
             vec![
-                // NOTE: Remove this once framemarking draft becomes RFC.
-                RtpHeaderExtensionParameters {
-                    uri: RtpHeaderExtensionUri::FrameMarkingDraft07,
-                    id: 6,
-                    encrypt: false,
-                },
-                RtpHeaderExtensionParameters {
-                    uri: RtpHeaderExtensionUri::FrameMarking,
-                    id: 7,
-                    encrypt: false,
-                },
                 RtpHeaderExtensionParameters {
                     uri: RtpHeaderExtensionUri::VideoOrientation,
-                    id: 11,
-                    encrypt: false,
-                },
-                RtpHeaderExtensionParameters {
-                    uri: RtpHeaderExtensionUri::TimeOffset,
-                    id: 12,
-                    encrypt: false,
-                },
-                RtpHeaderExtensionParameters {
-                    uri: RtpHeaderExtensionUri::AbsCaptureTime,
-                    id: 13,
+                    id: 8,
                     encrypt: false,
                 },
                 RtpHeaderExtensionParameters {
                     uri: RtpHeaderExtensionUri::PlayoutDelay,
-                    id: 14,
+                    id: 10,
+                    encrypt: false,
+                },
+                RtpHeaderExtensionParameters {
+                    uri: RtpHeaderExtensionUri::MediasoupPacketId,
+                    id: 11,
                     encrypt: false,
                 },
             ],
@@ -583,7 +723,104 @@ fn pipe_to_router_succeeds_with_video() {
 }
 
 #[test]
-fn pipe_to_router_fails_if_both_routers_belong_to_the_same_worker() {
+fn pipe_to_router_gives_abs_capture_time_to_pipe_consumer_if_producer_has_it() {
+    future::block_on(async move {
+        let (_worker1, _worker2, router1, router2, transport1, _transport2) = init().await;
+
+        let video_producer = transport1
+            .produce(video_producer_options_with_abs_capture_time())
+            .await
+            .expect("Failed to produce video");
+
+        let PipeProducerToRouterPair { pipe_consumer, .. } = router1
+            .pipe_producer_to_router(
+                video_producer.id(),
+                PipeToRouterOptions::new(router2.clone()),
+            )
+            .await
+            .expect("Failed to pipe video producer to router");
+
+        assert!(pipe_consumer.rtp_parameters().header_extensions.contains(
+            &RtpHeaderExtensionParameters {
+                uri: RtpHeaderExtensionUri::AbsCaptureTime,
+                id: 9,
+                encrypt: false,
+            }
+        ));
+    });
+}
+
+#[test]
+fn pipe_to_router_gives_dependency_descriptor_to_pipe_consumer_if_producer_has_it() {
+    future::block_on(async move {
+        let (_worker1, _worker2, router1, router2, transport1, _transport2) = init().await;
+
+        let video_producer = transport1
+            .produce(video_producer_options_with_dependency_descriptor())
+            .await
+            .expect("Failed to produce video");
+
+        let PipeProducerToRouterPair { pipe_consumer, .. } = router1
+            .pipe_producer_to_router(
+                video_producer.id(),
+                PipeToRouterOptions::new(router2.clone()),
+            )
+            .await
+            .expect("Failed to pipe video producer to router");
+
+        assert!(pipe_consumer.rtp_parameters().header_extensions.contains(
+            &RtpHeaderExtensionParameters {
+                uri: RtpHeaderExtensionUri::DependencyDescriptor,
+                id: 7,
+                encrypt: false,
+            }
+        ));
+    });
+}
+
+#[test]
+fn pipe_producer_to_router_with_unknown_producer_id_fails() {
+    future::block_on(async move {
+        let (_worker1, _worker2, router1, router2, _transport1, _transport2) = init().await;
+
+        let unknown_producer_id: ProducerId =
+            "12345678-1234-1234-1234-123456789012".parse().unwrap();
+
+        assert!(matches!(
+            router1
+                .pipe_producer_to_router(
+                    unknown_producer_id,
+                    PipeToRouterOptions::new(router2.clone()),
+                )
+                .await,
+            Err(PipeProducerToRouterError::ProducerNotFound(id)) if id == unknown_producer_id
+        ));
+    });
+}
+
+#[test]
+fn pipe_data_producer_to_router_with_unknown_data_producer_id_fails() {
+    future::block_on(async move {
+        let (_worker1, _worker2, router1, router2, _transport1, _transport2) = init().await;
+
+        let unknown_data_producer_id: DataProducerId =
+            "12345678-1234-1234-1234-123456789012".parse().unwrap();
+
+        assert!(matches!(
+            router1
+                .pipe_data_producer_to_router(
+                    unknown_data_producer_id,
+                    PipeToRouterOptions::new(router2.clone()),
+                )
+                .await,
+            Err(PipeDataProducerToRouterError::DataProducerNotFound(id))
+                if id == unknown_data_producer_id
+        ));
+    });
+}
+
+#[test]
+fn pipe_to_router_with_keep_id_true_fails_if_both_routers_belong_to_the_same_worker() {
     future::block_on(async move {
         let (worker1, _worker2, router1, _router2, transport1, _transport2) = init().await;
 
@@ -604,14 +841,43 @@ fn pipe_to_router_fails_if_both_routers_belong_to_the_same_worker() {
             )
             .await;
 
-        if let Err(PipeProducerToRouterError::ProduceFailed(ProduceError::Request(
-            RequestError::Response { reason },
-        ))) = result
-        {
-            assert!(reason.contains("already exists [method:transport.produce]"));
-        } else {
-            panic!("Unexpected result: {result:?}");
-        }
+        assert!(
+            matches!(result, Err(PipeProducerToRouterError::ProduceFailed(_))),
+            "Unexpected result: {result:?}"
+        );
+    });
+}
+
+#[test]
+fn pipe_to_router_with_keep_id_false_does_not_fail_if_both_routers_belong_to_the_same_worker() {
+    future::block_on(async move {
+        let (worker1, _worker2, router1, _router2, transport1, _transport2) = init().await;
+
+        let router1bis = worker1
+            .create_router(RouterOptions::new(media_codecs()))
+            .await
+            .expect("Failed to create router");
+
+        let video_producer = transport1
+            .produce(video_producer_options())
+            .await
+            .expect("Failed to produce video");
+
+        let PipeProducerToRouterPair {
+            pipe_producer,
+            pipe_consumer: _,
+        } = router1
+            .pipe_producer_to_router(video_producer.id(), {
+                let mut options = PipeToRouterOptions::new(router1bis.clone());
+                options.keep_id = false;
+                options
+            })
+            .await
+            .expect("Failed to pipe producer to router");
+
+        let pipe_producer = pipe_producer.into_inner();
+
+        assert_ne!(pipe_producer.id(), video_producer.id());
     });
 }
 
@@ -626,6 +892,7 @@ fn weak() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: None,
+                    expose_internal_ip: false,
                     port: None,
                     port_range: None,
                     flags: None,
@@ -662,6 +929,7 @@ fn create_with_fixed_port_succeeds() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: None,
+                    expose_internal_ip: false,
                     port: Some(port),
                     port_range: None,
                     flags: None,
@@ -687,6 +955,7 @@ fn create_with_enable_rtx_succeeds() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: None,
+                    expose_internal_ip: false,
                     port: None,
                     port_range: None,
                     flags: None,
@@ -747,35 +1016,19 @@ fn create_with_enable_rtx_succeeds() {
         assert_eq!(
             pipe_consumer.rtp_parameters().header_extensions,
             vec![
-                // NOTE: Remove this once framemarking draft becomes RFC.
-                RtpHeaderExtensionParameters {
-                    uri: RtpHeaderExtensionUri::FrameMarkingDraft07,
-                    id: 6,
-                    encrypt: false,
-                },
-                RtpHeaderExtensionParameters {
-                    uri: RtpHeaderExtensionUri::FrameMarking,
-                    id: 7,
-                    encrypt: false,
-                },
                 RtpHeaderExtensionParameters {
                     uri: RtpHeaderExtensionUri::VideoOrientation,
-                    id: 11,
-                    encrypt: false,
-                },
-                RtpHeaderExtensionParameters {
-                    uri: RtpHeaderExtensionUri::TimeOffset,
-                    id: 12,
-                    encrypt: false,
-                },
-                RtpHeaderExtensionParameters {
-                    uri: RtpHeaderExtensionUri::AbsCaptureTime,
-                    id: 13,
+                    id: 8,
                     encrypt: false,
                 },
                 RtpHeaderExtensionParameters {
                     uri: RtpHeaderExtensionUri::PlayoutDelay,
-                    id: 14,
+                    id: 10,
+                    encrypt: false,
+                },
+                RtpHeaderExtensionParameters {
+                    uri: RtpHeaderExtensionUri::MediasoupPacketId,
+                    id: 11,
                     encrypt: false,
                 },
             ],
@@ -806,6 +1059,7 @@ fn create_with_enable_srtp_succeeds() {
                     protocol: Protocol::Udp,
                     ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     announced_address: None,
+                    expose_internal_ip: false,
                     port: None,
                     port_range: None,
                     flags: None,
@@ -863,6 +1117,7 @@ fn create_with_invalid_srtp_parameters_fails() {
                 protocol: Protocol::Udp,
                 ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 announced_address: None,
+                expose_internal_ip: false,
                 port: None,
                 port_range: None,
                 flags: None,
@@ -906,7 +1161,7 @@ fn consume_for_pipe_producer_succeeds() {
             .await
             .expect("Failed to pause video producer");
 
-        router1
+        let PipeProducerToRouterPair { pipe_producer, .. } = router1
             .pipe_producer_to_router(
                 video_producer.id(),
                 PipeToRouterOptions::new(router2.clone()),
@@ -914,9 +1169,11 @@ fn consume_for_pipe_producer_succeeds() {
             .await
             .expect("Failed to pipe video producer to router");
 
+        let pipe_video_producer = pipe_producer.into_inner();
+
         let video_consumer = transport2
             .consume(ConsumerOptions::new(
-                video_producer.id(),
+                pipe_video_producer.id(),
                 consumer_device_capabilities(),
             ))
             .await
@@ -965,6 +1222,10 @@ fn consume_for_pipe_producer_succeeds() {
         assert_eq!(video_consumer.rtp_parameters().encodings.len(), 1);
         assert!(video_consumer.rtp_parameters().encodings[0].ssrc.is_some());
         assert!(video_consumer.rtp_parameters().encodings[0].rtx.is_some());
+        assert_eq!(
+            video_consumer.rtp_parameters().msid,
+            Some("aaaa-bbbb".to_string())
+        );
         assert_eq!(video_consumer.r#type(), ConsumerType::Simulcast);
         assert!(!video_consumer.paused());
         assert!(video_consumer.producer_paused());
@@ -996,7 +1257,10 @@ fn producer_pause_resume_are_transmitted_to_pipe_consumer() {
             .await
             .expect("Failed to pause video producer");
 
-        router1
+        let PipeProducerToRouterPair {
+            pipe_producer,
+            pipe_consumer: _,
+        } = router1
             .pipe_producer_to_router(
                 video_producer.id(),
                 PipeToRouterOptions::new(router2.clone()),
@@ -1004,9 +1268,11 @@ fn producer_pause_resume_are_transmitted_to_pipe_consumer() {
             .await
             .expect("Failed to pipe video producer to router");
 
+        let pipe_video_producer = pipe_producer.into_inner();
+
         let video_consumer = transport2
             .consume(ConsumerOptions::new(
-                video_producer.id(),
+                pipe_video_producer.id(),
                 consumer_device_capabilities(),
             ))
             .await
@@ -1071,8 +1337,8 @@ fn pipe_to_router_succeeds_with_data() {
             .expect("Failed to produce data");
 
         let PipeDataProducerToRouterPair {
-            pipe_data_consumer,
             pipe_data_producer,
+            pipe_data_consumer,
         } = router1
             .pipe_data_producer_to_router(
                 data_producer.id(),
@@ -1115,7 +1381,6 @@ fn pipe_to_router_succeeds_with_data() {
         assert_eq!(pipe_data_consumer.label().as_str(), "foo");
         assert_eq!(pipe_data_consumer.protocol().as_str(), "bar");
 
-        assert_eq!(pipe_data_producer.id(), data_producer.id());
         assert_eq!(pipe_data_producer.r#type(), DataProducerType::Sctp);
         {
             let sctp_stream_parameters = pipe_data_producer.sctp_stream_parameters();
@@ -1142,7 +1407,10 @@ fn data_consume_for_pipe_data_producer_succeeds() {
             .await
             .expect("Failed to produce data");
 
-        router1
+        let PipeDataProducerToRouterPair {
+            pipe_data_producer,
+            pipe_data_consumer: _,
+        } = router1
             .pipe_data_producer_to_router(
                 data_producer.id(),
                 PipeToRouterOptions::new(router2.clone()),
@@ -1150,8 +1418,10 @@ fn data_consume_for_pipe_data_producer_succeeds() {
             .await
             .expect("Failed to pipe data producer to router");
 
+        let pipe_data_producer = pipe_data_producer.into_inner();
+
         let data_consumer = transport2
-            .consume_data(DataConsumerOptions::new_sctp(data_producer.id()))
+            .consume_data(DataConsumerOptions::new_sctp(pipe_data_producer.id()))
             .await
             .expect("Failed to create data consumer");
 
@@ -1168,6 +1438,327 @@ fn data_consume_for_pipe_data_producer_succeeds() {
         }
         assert_eq!(data_consumer.label().as_str(), "foo");
         assert_eq!(data_consumer.protocol().as_str(), "bar");
+    });
+}
+
+#[test]
+fn data_consume_for_pipe_data_producer_succeeds_with_subchannels() {
+    future::block_on(async move {
+        let (_worker1, _worker2, router1, router2, _transport1, _transport2) = init().await;
+
+        let direct_transport_1 = router1
+            .create_direct_transport(DirectTransportOptions::default())
+            .await
+            .expect("Failed to create direct transport in router1");
+
+        let data_producer = direct_transport_1
+            .produce_data({
+                let mut options = DataProducerOptions::new_direct();
+
+                options.label = "foo".to_string();
+                options.protocol = "bar".to_string();
+
+                options
+            })
+            .await
+            .expect("Failed to produce data");
+
+        let PipeDataProducerToRouterPair {
+            pipe_data_producer: _pipe_data_producer,
+            pipe_data_consumer,
+        } = router1
+            .pipe_data_producer_to_router(
+                data_producer.id(),
+                PipeToRouterOptions::new(router2.clone()),
+            )
+            .await
+            .expect("Failed to pipe data producer to router");
+
+        let direct_transport_2 = router2
+            .create_direct_transport(DirectTransportOptions::default())
+            .await
+            .expect("Failed to create direct transport in router2");
+
+        let data_consumer = direct_transport_2
+            .consume_data(DataConsumerOptions::new_direct(
+                data_producer.id(),
+                Some(vec![123, 666, 777]),
+            ))
+            .await
+            .expect("Failed to create data consumer");
+
+        // Resolved with all received messages once the last sent one is received.
+        let (received_tx, received_rx) = async_oneshot::oneshot::<Vec<String>>();
+        let _handler = data_consumer.on_message({
+            let received_tx = Mutex::new(Some(received_tx));
+            let received_messages = Mutex::new(Vec::<String>::new());
+
+            move |message| {
+                let text = match message {
+                    WebRtcMessage::String(binary) => String::from_utf8(binary.to_vec()).unwrap(),
+                    _ => {
+                        panic!("Unexpected non-string message");
+                    }
+                };
+                let is_last_message = text == "bye";
+
+                received_messages.lock().push(text);
+
+                if is_last_message {
+                    if let Some(mut received_tx) = received_tx.lock().take() {
+                        let _ = received_tx.send(received_messages.lock().clone());
+                    }
+                }
+            }
+        });
+
+        let direct_data_producer = match &data_producer {
+            DataProducer::Direct(direct_data_producer) => direct_data_producer,
+            _ => {
+                panic!("Expected direct data producer");
+            }
+        };
+
+        // The pipe DataConsumer is not subscribed to any subchannel, so it must allow the
+        // message to pass through and reach the final DataConsumer.
+        direct_data_producer
+            .send(
+                WebRtcMessage::String(Cow::Borrowed("hello1".as_bytes())),
+                Some(vec![123, 124]),
+                Some(666),
+                None,
+            )
+            .expect("Failed to send message");
+
+        // Subscribe the pipe DataConsumer to subchannels 123, 124 and 666.
+        pipe_data_consumer
+            .set_subchannels(vec![123, 124, 666])
+            .await
+            .expect("Failed to set data consumer subchannels");
+
+        // The pipe DataConsumer is subscribed to subchannels 123 and 666 so it must allow
+        // the message to pass through and reach the final DataConsumer.
+        direct_data_producer
+            .send(
+                WebRtcMessage::String(Cow::Borrowed("hello2".as_bytes())),
+                Some(vec![123]),
+                Some(666),
+                None,
+            )
+            .expect("Failed to send message");
+
+        // The pipe DataConsumer is subscribed to subchannels 124 and 666 so it must allow
+        // the message to pass through, however the final DataConsumer is not subscribed to
+        // subchannel 124 so the message must not reach it.
+        direct_data_producer
+            .send(
+                WebRtcMessage::String(Cow::Borrowed("hello3".as_bytes())),
+                Some(vec![124]),
+                Some(666),
+                None,
+            )
+            .expect("Failed to send message");
+
+        // The pipe DataConsumer is not subscribed to subchannel 125 so it must not allow
+        // the message to pass through.
+        direct_data_producer
+            .send(
+                WebRtcMessage::String(Cow::Borrowed("hello4".as_bytes())),
+                Some(vec![125]),
+                Some(666),
+                None,
+            )
+            .expect("Failed to send message");
+
+        // The final DataConsumer is subscribed to subchannel 666 so it must not receive
+        // the message.
+        direct_data_producer
+            .send(
+                WebRtcMessage::String(Cow::Borrowed("hello5".as_bytes())),
+                Some(vec![123]),
+                None,
+                Some(666),
+            )
+            .expect("Failed to send message");
+
+        // The final DataConsumer is subscribed to subchannel 777 so it must not receive
+        // the message.
+        direct_data_producer
+            .send(
+                WebRtcMessage::String(Cow::Borrowed("hello6".as_bytes())),
+                None,
+                Some(123),
+                Some(777),
+            )
+            .expect("Failed to send message");
+
+        // Send a message without subchannels so it's guaranteed that it will reach the
+        // final DataConsumer. And wait for reception of this message so at this time we
+        // know that previous ones also arrived.
+        direct_data_producer
+            .send(
+                WebRtcMessage::String(Cow::Borrowed("bye".as_bytes())),
+                None,
+                None,
+                None,
+            )
+            .expect("Failed to send message");
+
+        let received_messages = received_rx.await.expect("Failed to receive messages");
+
+        assert_eq!(received_messages, ["hello1", "hello2", "bye"]);
+    });
+}
+
+#[test]
+fn data_consume_for_pipe_data_producer_succeeds_with_ignored_subchannel() {
+    future::block_on(async move {
+        let (_worker1, _worker2, router1, router2, _transport1, _transport2) = init().await;
+
+        let direct_transport_1 = router1
+            .create_direct_transport(DirectTransportOptions::default())
+            .await
+            .expect("Failed to create direct transport in router1");
+
+        let data_producer = direct_transport_1
+            .produce_data({
+                let mut options = DataProducerOptions::new_direct();
+
+                options.label = "foo".to_string();
+                options.protocol = "bar".to_string();
+
+                options
+            })
+            .await
+            .expect("Failed to produce data");
+
+        let PipeDataProducerToRouterPair {
+            pipe_data_producer: _pipe_data_producer,
+            pipe_data_consumer,
+        } = router1
+            .pipe_data_producer_to_router(
+                data_producer.id(),
+                PipeToRouterOptions::new(router2.clone()),
+            )
+            .await
+            .expect("Failed to pipe data producer to router");
+
+        let direct_transport_2 = router2
+            .create_direct_transport(DirectTransportOptions::default())
+            .await
+            .expect("Failed to create direct transport in router2");
+
+        let data_consumer_1 = direct_transport_2
+            .consume_data(DataConsumerOptions::new_direct(
+                data_producer.id(),
+                Some(vec![111]),
+            ))
+            .await
+            .expect("Failed to create data consumer");
+
+        let data_consumer_2 = direct_transport_2
+            .consume_data(DataConsumerOptions::new_direct(
+                data_producer.id(),
+                Some(vec![222]),
+            ))
+            .await
+            .expect("Failed to create data consumer");
+
+        // A pipe DataConsumer must be subscribed to the union of the subchannels of all
+        // the DataConsumers behind it.
+        pipe_data_consumer
+            .set_subchannels(vec![111, 222])
+            .await
+            .expect("Failed to set data consumer subchannels");
+
+        // Resolved with all received messages once the last sent one is received.
+        let (received_tx_1, received_rx_1) = async_oneshot::oneshot::<Vec<String>>();
+        let _handler_1 = data_consumer_1.on_message({
+            let received_tx = Mutex::new(Some(received_tx_1));
+            let received_messages = Mutex::new(Vec::<String>::new());
+
+            move |message| {
+                let text = match message {
+                    WebRtcMessage::String(binary) => String::from_utf8(binary.to_vec()).unwrap(),
+                    _ => {
+                        panic!("Unexpected non-string message");
+                    }
+                };
+                let is_last_message = text == "bye";
+
+                received_messages.lock().push(text);
+
+                if is_last_message {
+                    if let Some(mut received_tx) = received_tx.lock().take() {
+                        let _ = received_tx.send(received_messages.lock().clone());
+                    }
+                }
+            }
+        });
+
+        // Resolved with all received messages once the last sent one is received.
+        let (received_tx_2, received_rx_2) = async_oneshot::oneshot::<Vec<String>>();
+        let _handler_2 = data_consumer_2.on_message({
+            let received_tx = Mutex::new(Some(received_tx_2));
+            let received_messages = Mutex::new(Vec::<String>::new());
+
+            move |message| {
+                let text = match message {
+                    WebRtcMessage::String(binary) => String::from_utf8(binary.to_vec()).unwrap(),
+                    _ => {
+                        panic!("Unexpected non-string message");
+                    }
+                };
+                let is_last_message = text == "bye";
+
+                received_messages.lock().push(text);
+
+                if is_last_message {
+                    if let Some(mut received_tx) = received_tx.lock().take() {
+                        let _ = received_tx.send(received_messages.lock().clone());
+                    }
+                }
+            }
+        });
+
+        let direct_data_producer = match &data_producer {
+            DataProducer::Direct(direct_data_producer) => direct_data_producer,
+            _ => {
+                panic!("Expected direct data producer");
+            }
+        };
+
+        // The pipe DataConsumer is subscribed to subchannel 111, but being a pipe
+        // DataConsumer it must not apply the ignored subchannel itself. Otherwise it would
+        // drop the message for every DataConsumer behind it rather than just for the first
+        // one. The ignored subchannel travels within the message and is applied by the
+        // final DataConsumers, so the second one must still receive it.
+        direct_data_producer
+            .send(
+                WebRtcMessage::String(Cow::Borrowed("hello1".as_bytes())),
+                None,
+                None,
+                Some(111),
+            )
+            .expect("Failed to send message");
+
+        // Send a message without subchannels so it's guaranteed that it will reach both
+        // final DataConsumers. And wait for reception of this message so at this time we
+        // know whether the previous one arrived.
+        direct_data_producer
+            .send(
+                WebRtcMessage::String(Cow::Borrowed("bye".as_bytes())),
+                None,
+                None,
+                None,
+            )
+            .expect("Failed to send message");
+
+        let received_messages_1 = received_rx_1.await.expect("Failed to receive messages");
+        let received_messages_2 = received_rx_2.await.expect("Failed to receive messages");
+
+        assert_eq!(received_messages_1, ["bye"]);
+        assert_eq!(received_messages_2, ["hello1", "bye"]);
     });
 }
 
@@ -1191,6 +1782,7 @@ fn pipe_to_router_called_twice_generates_single_pair() {
                 protocol: Protocol::Udp,
                 ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 announced_address: None,
+                expose_internal_ip: false,
                 port: None,
                 port_range: None,
                 flags: None,

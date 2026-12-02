@@ -1,20 +1,26 @@
 {
 	"compileOnSave": true,
 	"compilerOptions": {
-		"lib": ["es2022"],
-		"target": "esnext",
-		"module": "commonjs",
-		"moduleResolution": "node",
-		"strict": true,
+		"rootDir": "node/src",
 		"outDir": "node/lib",
+		"target": "ES2024",
+		"lib": ["ES2024"],
+		"types": ["node", "jest"],
+		"module": "NodeNext",
+		"moduleResolution": "NodeNext",
 		"declaration": true,
-		"declarationMap": true
+		"declarationMap": true,
+		"declarationDir": "node/lib",
+		"isolatedModules": true,
+		"allowUnreachableCode": false,
+		"allowUnusedLabels": false,
+		"noFallthroughCasesInSwitch": true,
+		"noImplicitOverride": true,
+		"noImplicitReturns": true,
+		"noPropertyAccessFromIndexSignature": true,
+		"noUncheckedIndexedAccess": true,
+		"noUncheckedSideEffectImports": true,
+		"strict": true
 	},
-	"include": ["node/src"],
-	"watchOptions": {
-		"watchFile": "useFsEvents",
-		"watchDirectory": "useFsEvents",
-		"fallbackPolling": "dynamicPriority",
-		"synchronousWatchDirectory": true
-	}
+	"include": ["node/src"]
 }

@@ -2,9 +2,9 @@
 #define MS_SETTINGS_HPP
 
 #include "common.hpp"
+#include "channel/ChannelRequest.hpp"
 #include "LogLevel.hpp"
-#include "Channel/ChannelRequest.hpp"
-#include <absl/container/flat_hash_map.h>
+#include <ankerl/unordered_dense.h>
 #include <string>
 #include <vector>
 
@@ -24,40 +24,45 @@ public:
 		bool score{ false };
 		bool simulcast{ false };
 		bool svc{ false };
+		bool codec{ false };
 		bool sctp{ false };
 		bool message{ false };
 	};
 
 public:
-	// Struct holding the configuration.
+	/**
+	 * Struct with the configuration.
+	 */
 	struct Configuration
 	{
 		LogLevel logLevel{ LogLevel::LOG_ERROR };
-		struct LogTags logTags;
-		uint16_t rtcMinPort{ 10000u };
-		uint16_t rtcMaxPort{ 59999u };
+		LogTags logTags;
+		uint16_t rtcMinPort{ 10000 };
+		uint16_t rtcMaxPort{ 59999 };
 		std::string dtlsCertificateFile;
 		std::string dtlsPrivateKeyFile;
-		std::string libwebrtcFieldTrials{ "WebRTC-Bwe-AlrLimitedBackoff/Enabled/" };
-		bool liburingDisabled{ false };
 	};
 
 public:
 	static void SetConfiguration(int argc, char* argv[]);
+
+	static void SetLogLevel(std::string& level);
+
+	static void SetLogTags(const std::vector<std::string>& tags);
+
 	static void PrintConfiguration();
+
 	static void HandleRequest(Channel::ChannelRequest* request);
 
 private:
-	static void SetLogLevel(std::string& level);
-	static void SetLogTags(const std::vector<std::string>& tags);
 	static void SetDtlsCertificateAndPrivateKeyFiles();
 
 public:
-	thread_local static struct Configuration configuration;
+	static thread_local Configuration configuration;
 
 private:
-	static absl::flat_hash_map<std::string, LogLevel> String2LogLevel; // NOLINT(readability-identifier-naming)
-	static absl::flat_hash_map<LogLevel, std::string> LogLevel2String; // NOLINT(readability-identifier-naming)
+	static const ankerl::unordered_dense::map<std::string, LogLevel> String2LogLevel;
+	static const ankerl::unordered_dense::map<LogLevel, std::string> LogLevel2String;
 };
 
 #endif

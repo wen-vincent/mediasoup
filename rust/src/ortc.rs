@@ -1,13 +1,13 @@
-use crate::rtp_parameters::{
+use crate::fbs::{ToFbs, TryFromFbs};
+use crate::supported_rtp_capabilities;
+use mediasoup_sys::fbs::rtp_parameters;
+use mediasoup_types::rtp_parameters::{
     MediaKind, MimeType, MimeTypeAudio, MimeTypeVideo, RtcpFeedback, RtcpParameters,
     RtpCapabilities, RtpCapabilitiesFinalized, RtpCodecCapability, RtpCodecCapabilityFinalized,
     RtpCodecParameters, RtpCodecParametersParameters, RtpCodecParametersParametersValue,
     RtpEncodingParameters, RtpEncodingParametersRtx, RtpHeaderExtensionDirection,
     RtpHeaderExtensionParameters, RtpHeaderExtensionUri, RtpParameters,
 };
-use crate::scalability_modes::ScalabilityMode;
-use crate::supported_rtp_capabilities;
-use mediasoup_sys::fbs::rtp_parameters;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -42,8 +42,6 @@ pub struct RtpMappingEncoding {
     pub ssrc: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rid: Option<String>,
-    #[serde(default, skip_serializing_if = "ScalabilityMode::is_none")]
-    pub scalability_mode: ScalabilityMode,
     pub mapped_ssrc: u32,
 }
 
@@ -54,33 +52,11 @@ pub struct RtpMapping {
     pub encodings: Vec<RtpMappingEncoding>,
 }
 
-impl RtpMapping {
-    pub(crate) fn to_fbs(&self) -> rtp_parameters::RtpMapping {
-        rtp_parameters::RtpMapping {
-            codecs: self
-                .codecs
-                .iter()
-                .map(|mapping| rtp_parameters::CodecMapping {
-                    payload_type: mapping.payload_type,
-                    mapped_payload_type: mapping.mapped_payload_type,
-                })
-                .collect(),
-            encodings: self
-                .encodings
-                .iter()
-                .map(|mapping| rtp_parameters::EncodingMapping {
-                    rid: mapping.rid.clone().map(|rid| rid.to_string()),
-                    ssrc: mapping.ssrc,
-                    scalability_mode: Some(mapping.scalability_mode.to_string()),
-                    mapped_ssrc: mapping.mapped_ssrc,
-                })
-                .collect(),
-        }
-    }
+impl<'a> TryFromFbs<'a> for RtpMapping {
+    type FbsType = rtp_parameters::RtpMappingRef<'a>;
+    type Error = Box<dyn Error + Send + Sync>;
 
-    pub(crate) fn from_fbs_ref(
-        mapping: rtp_parameters::RtpMappingRef<'_>,
-    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+    fn try_from_fbs(mapping: Self::FbsType) -> Result<Self, Self::Error> {
         Ok(Self {
             codecs: mapping
                 .codecs()?
@@ -99,16 +75,37 @@ impl RtpMapping {
                     Ok(RtpMappingEncoding {
                         rid: mapping?.rid()?.map(|rid| rid.to_string()),
                         ssrc: mapping?.ssrc()?,
-                        scalability_mode: mapping?
-                            .scalability_mode()?
-                            .map(|maybe_scalability_mode| maybe_scalability_mode.parse())
-                            .transpose()?
-                            .unwrap_or_default(),
                         mapped_ssrc: mapping?.mapped_ssrc()?,
                     })
                 })
                 .collect::<Result<Vec<_>, Box<dyn Error + Send + Sync>>>()?,
         })
+    }
+}
+
+impl ToFbs for RtpMapping {
+    type FbsType = rtp_parameters::RtpMapping;
+
+    fn to_fbs(&self) -> Self::FbsType {
+        rtp_parameters::RtpMapping {
+            codecs: self
+                .codecs
+                .iter()
+                .map(|mapping| rtp_parameters::CodecMapping {
+                    payload_type: mapping.payload_type,
+                    mapped_payload_type: mapping.mapped_payload_type,
+                })
+                .collect(),
+            encodings: self
+                .encodings
+                .iter()
+                .map(|mapping| rtp_parameters::EncodingMapping {
+                    rid: mapping.rid.clone().map(|rid| rid.to_string()),
+                    ssrc: mapping.ssrc,
+                    mapped_ssrc: mapping.mapped_ssrc,
+                })
+                .collect(),
+        }
     }
 }
 
@@ -430,6 +427,10 @@ pub(crate) fn get_producer_rtp_parameters_mapping(
 
         // Search for the associated media codec.
         let associated_media_codec = rtp_parameters.codecs.iter().find(|media_codec| {
+            if media_codec.is_rtx() {
+                return false;
+            }
+
             let media_codec_payload_type = media_codec.payload_type();
             let codec_parameters_apt = codec.parameters().get("apt");
 
@@ -494,7 +495,6 @@ pub(crate) fn get_producer_rtp_parameters_mapping(
         rtp_mapping.encodings.push(RtpMappingEncoding {
             ssrc: encoding.ssrc,
             rid: encoding.rid.clone(),
-            scalability_mode: encoding.scalability_mode.clone(),
             mapped_ssrc,
         });
 
@@ -577,7 +577,7 @@ pub(crate) fn get_consumable_rtp_parameters(
 
             match cap_rtx_codec_parameters_apt {
                 Some(RtpCodecParametersParametersValue::Number(apt)) => {
-                    u8::try_from(*apt).map_or(false, |apt| apt == consumable_codec.payload_type())
+                    u8::try_from(*apt).is_ok_and(|apt| apt == consumable_codec.payload_type())
                 }
                 _ => false,
             }
@@ -633,6 +633,33 @@ pub(crate) fn get_consumable_rtp_parameters(
             continue;
         }
 
+        // 'abs-capture-time' is just proxied from the packets of this Producer, so don't announce it
+        // to Consumers unless this Producer negotiated it. Otherwise a Producer created out of a
+        // pipe Consumer would announce it and the worker would wait forever for an extension that
+        // is never going to arrive.
+        if cap_ext.uri == RtpHeaderExtensionUri::AbsCaptureTime
+            && !params
+                .header_extensions
+                .iter()
+                .any(|ext| ext.uri == cap_ext.uri)
+        {
+            continue;
+        }
+
+        // The Dependency Descriptor RTP extension given to a Consumer is written out of the one in
+        // the packets of this Producer, so don't announce it to Consumers unless this Producer
+        // negotiated it. Otherwise a Consumer would negotiate an extension that is never going to
+        // arrive, and it would wrap its frame ids at the 16 bits of the Dependency Descriptor
+        // rather than at the 15 of the VP9 picture ids it is actually given.
+        if cap_ext.uri == RtpHeaderExtensionUri::DependencyDescriptor
+            && !params
+                .header_extensions
+                .iter()
+                .any(|ext| ext.uri == cap_ext.uri)
+        {
+            continue;
+        }
+
         let consumable_ext = RtpHeaderExtensionParameters {
             uri: cap_ext.uri,
             id: cap_ext.preferred_id,
@@ -664,6 +691,8 @@ pub(crate) fn get_consumable_rtp_parameters(
         cname: params.rtcp.cname.clone(),
         reduced_size: true,
     };
+
+    consumable_params.msid.clone_from(&params.msid);
 
     consumable_params
 }
@@ -704,9 +733,11 @@ pub(crate) fn get_consumer_rtp_parameters(
     remote_rtp_capabilities: &RtpCapabilities,
     pipe: bool,
     enable_rtx: bool,
+    enable_bwe: bool,
 ) -> Result<RtpParameters, ConsumerRtpParametersError> {
     let mut consumer_params = RtpParameters {
         rtcp: consumable_rtp_parameters.rtcp.clone(),
+        msid: consumable_rtp_parameters.msid.clone(),
         ..RtpParameters::default()
     };
 
@@ -745,7 +776,7 @@ pub(crate) fn get_consumer_rtp_parameters(
             let associated_media_codec = consumer_params.codecs.iter().find(|media_codec| {
                 match codec.parameters().get("apt") {
                     Some(RtpCodecParametersParametersValue::Number(apt)) => {
-                        u8::try_from(*apt).map_or(false, |apt| media_codec.payload_type() == apt)
+                        u8::try_from(*apt).is_ok_and(|apt| media_codec.payload_type() == apt)
                     }
                     _ => false,
                 }
@@ -778,6 +809,17 @@ pub(crate) fn get_consumer_rtp_parameters(
         })
         .cloned()
         .collect();
+
+    // A transport that doesn't run bandwidth estimation must not negotiate it. Dropping its header
+    // extensions is enough, since the RTCP feedback below is reduced out of them.
+    if !enable_bwe {
+        consumer_params.header_extensions.retain(|ext| {
+            !matches!(
+                ext.uri,
+                RtpHeaderExtensionUri::AbsSendTime | RtpHeaderExtensionUri::TransportWideCcDraft01
+            )
+        });
+    }
 
     // Reduce codecs' RTCP feedback. Use Transport-CC if available, REMB otherwise.
     if consumer_params
@@ -887,6 +929,7 @@ pub(crate) fn get_pipe_consumer_rtp_parameters(
         header_extensions: vec![],
         encodings: vec![],
         rtcp: consumable_rtp_parameters.rtcp.clone(),
+        msid: consumable_rtp_parameters.msid.clone(),
     };
 
     for codec in &consumable_rtp_parameters.codecs {
@@ -896,9 +939,11 @@ pub(crate) fn get_pipe_consumer_rtp_parameters(
 
         let mut codec = codec.clone();
 
+        // Drop the bandwidth estimation feedback, which a PipeTransport doesn't run, and the
+        // generic NACK when there is no RTX to retransmit with.
         codec.rtcp_feedback_mut().retain(|fb| {
-            matches!(fb, RtcpFeedback::NackPli | RtcpFeedback::CcmFir)
-                || (enable_rtx && fb == &RtcpFeedback::Nack)
+            !matches!(fb, RtcpFeedback::GoogRemb | RtcpFeedback::TransportCc)
+                && (enable_rtx || fb != &RtcpFeedback::Nack)
         });
 
         consumer_params.codecs.push(codec);
@@ -937,6 +982,23 @@ pub(crate) fn get_pipe_consumer_rtp_parameters(
     }
 
     consumer_params
+}
+
+/// Removes from the given RTP parameters everything related to bandwidth estimation, which a
+/// transport that doesn't run it must not negotiate.
+pub(crate) fn disable_bwe_in_rtp_parameters(rtp_parameters: &mut RtpParameters) {
+    rtp_parameters.header_extensions.retain(|ext| {
+        !matches!(
+            ext.uri,
+            RtpHeaderExtensionUri::AbsSendTime | RtpHeaderExtensionUri::TransportWideCcDraft01
+        )
+    });
+
+    for codec in &mut rtp_parameters.codecs {
+        codec
+            .rtcp_feedback_mut()
+            .retain(|fb| !matches!(fb, RtcpFeedback::GoogRemb | RtcpFeedback::TransportCc));
+    }
 }
 
 struct CodecToMatch<'a> {
@@ -1070,7 +1132,7 @@ fn match_codecs(
                 return Err(());
             }
         }
-        MimeType::Video(MimeTypeVideo::H264 | MimeTypeVideo::H264Svc) => {
+        MimeType::Video(MimeTypeVideo::H264) => {
             if strict {
                 let packetization_mode_a = codec_a
                     .parameters

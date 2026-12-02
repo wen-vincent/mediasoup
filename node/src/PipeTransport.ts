@@ -1,38 +1,46 @@
-import * as flatbuffers from 'flatbuffers';
+import type * as flatbuffers from 'flatbuffers';
 import { Logger } from './Logger';
 import { EnhancedEventEmitter } from './enhancedEvents';
 import * as ortc from './ortc';
+import type {
+	PipeTransport,
+	PipeConsumerOptions,
+	PipeTransportDump,
+	PipeTransportStat,
+	PipeTransportEvents,
+	PipeTransportObserver,
+	PipeTransportObserverEvents,
+} from './PipeTransportTypes';
+import type { Transport, TransportTuple, SctpState } from './TransportTypes';
 import {
-	BaseTransportDump,
-	BaseTransportStats,
+	TransportImpl,
+	TransportConstructorOptions,
 	parseBaseTransportDump,
 	parseBaseTransportStats,
 	parseSctpState,
 	parseTuple,
 	parseTransportTraceEventData,
-	Transport,
-	TransportListenInfo,
-	TransportListenIp,
-	TransportTuple,
-	TransportEvents,
-	TransportObserverEvents,
-	TransportConstructorOptions,
-	SctpState,
 } from './Transport';
-import { Consumer, ConsumerType } from './Consumer';
-import { Producer } from './Producer';
+import type { Producer } from './ProducerTypes';
+import type { Consumer, ConsumerType } from './ConsumerTypes';
+import { ConsumerImpl } from './Consumer';
+import type { RtpParameters } from './rtpParametersTypes';
 import {
-	RtpParameters,
 	serializeRtpEncodingParameters,
 	serializeRtpParameters,
-} from './RtpParameters';
-import { SctpParameters, NumSctpStreams } from './SctpParameters';
+} from './rtpParametersFbsUtils';
+import type {
+	SctpParameters,
+	SctpNegotiatedCapabilities,
+} from './sctpParametersTypes';
+import type { SrtpParameters } from './srtpParametersTypes';
 import {
 	parseSrtpParameters,
 	serializeSrtpParameters,
-	SrtpParameters,
-} from './SrtpParameters';
-import { AppData, Either } from './types';
+} from './srtpParametersFbsUtils';
+import type { AppData } from './types';
+import { NotFoundError } from './errors';
+import * as utils from './utils';
 import { generateUUIDv4 } from './utils';
 import { MediaKind as FbsMediaKind } from './fbs/rtp-parameters/media-kind';
 import * as FbsRtpParameters from './fbs/rtp-parameters';
@@ -40,104 +48,6 @@ import { Event, Notification } from './fbs/notification';
 import * as FbsRequest from './fbs/request';
 import * as FbsTransport from './fbs/transport';
 import * as FbsPipeTransport from './fbs/pipe-transport';
-
-type PipeTransportListenInfo = {
-	/**
-	 * Listening info.
-	 */
-	listenInfo: TransportListenInfo;
-};
-
-type PipeTransportListenIp = {
-	/**
-	 * Listening IP address.
-	 */
-	listenIp: TransportListenIp | string;
-
-	/**
-	 * Fixed port to listen on instead of selecting automatically from Worker's port
-	 * range.
-	 */
-	port?: number;
-};
-
-type PipeTransportListen = Either<
-	PipeTransportListenInfo,
-	PipeTransportListenIp
->;
-
-export type PipeTransportOptions<
-	PipeTransportAppData extends AppData = AppData,
-> = {
-	/**
-	 * Create a SCTP association. Default false.
-	 */
-	enableSctp?: boolean;
-
-	/**
-	 * SCTP streams number.
-	 */
-	numSctpStreams?: NumSctpStreams;
-
-	/**
-	 * Maximum allowed size for SCTP messages sent by DataProducers.
-	 * Default 268435456.
-	 */
-	maxSctpMessageSize?: number;
-
-	/**
-	 * Maximum SCTP send buffer used by DataConsumers.
-	 * Default 268435456.
-	 */
-	sctpSendBufferSize?: number;
-
-	/**
-	 * Enable RTX and NACK for RTP retransmission. Useful if both Routers are
-	 * located in different hosts and there is packet lost in the link. For this
-	 * to work, both PipeTransports must enable this setting. Default false.
-	 */
-	enableRtx?: boolean;
-
-	/**
-	 * Enable SRTP. Useful to protect the RTP and RTCP traffic if both Routers
-	 * are located in different hosts. For this to work, connect() must be called
-	 * with remote SRTP parameters. Default false.
-	 */
-	enableSrtp?: boolean;
-
-	/**
-	 * Custom application data.
-	 */
-	appData?: PipeTransportAppData;
-} & PipeTransportListen;
-
-export type PipeTransportStat = BaseTransportStats & {
-	type: string;
-	tuple: TransportTuple;
-};
-
-export type PipeConsumerOptions<ConsumerAppData> = {
-	/**
-	 * The id of the Producer to consume.
-	 */
-	producerId: string;
-
-	/**
-	 * Custom application data.
-	 */
-	appData?: ConsumerAppData;
-};
-
-export type PipeTransportEvents = TransportEvents & {
-	sctpstatechange: [SctpState];
-};
-
-export type PipeTransportObserver =
-	EnhancedEventEmitter<PipeTransportObserverEvents>;
-
-export type PipeTransportObserverEvents = TransportObserverEvents & {
-	sctpstatechange: [SctpState];
-};
 
 type PipeTransportConstructorOptions<PipeTransportAppData> =
 	TransportConstructorOptions<PipeTransportAppData> & {
@@ -148,31 +58,24 @@ export type PipeTransportData = {
 	tuple: TransportTuple;
 	sctpParameters?: SctpParameters;
 	sctpState?: SctpState;
-	rtx: boolean;
-	srtpParameters?: SrtpParameters;
-};
-
-export type PipeTransportDump = BaseTransportDump & {
-	tuple: TransportTuple;
+	sctpNegotiatedCapabilities?: SctpNegotiatedCapabilities;
 	rtx: boolean;
 	srtpParameters?: SrtpParameters;
 };
 
 const logger = new Logger('PipeTransport');
 
-export class PipeTransport<
-	PipeTransportAppData extends AppData = AppData,
-> extends Transport<
-	PipeTransportAppData,
-	PipeTransportEvents,
-	PipeTransportObserver
-> {
+export class PipeTransportImpl<PipeTransportAppData extends AppData = AppData>
+	extends TransportImpl<
+		PipeTransportAppData,
+		PipeTransportEvents,
+		PipeTransportObserver
+	>
+	implements Transport, PipeTransport
+{
 	// PipeTransport data.
 	readonly #data: PipeTransportData;
 
-	/**
-	 * @private
-	 */
 	constructor(options: PipeTransportConstructorOptions<PipeTransportAppData>) {
 		const observer: PipeTransportObserver =
 			new EnhancedEventEmitter<PipeTransportObserverEvents>();
@@ -192,51 +95,38 @@ export class PipeTransport<
 		};
 
 		this.handleWorkerNotifications();
+		this.handleListenerError();
 	}
 
-	/**
-	 * Observer.
-	 *
-	 * @override
-	 */
-	get observer(): PipeTransportObserver {
+	get type(): 'pipe' {
+		return 'pipe';
+	}
+
+	override get observer(): PipeTransportObserver {
 		return super.observer;
 	}
 
-	/**
-	 * Transport tuple.
-	 */
 	get tuple(): TransportTuple {
-		return this.#data.tuple;
+		return utils.clone(this.#data.tuple);
 	}
 
-	/**
-	 * SCTP parameters.
-	 */
 	get sctpParameters(): SctpParameters | undefined {
-		return this.#data.sctpParameters;
+		return utils.clone(this.#data.sctpParameters);
 	}
 
-	/**
-	 * SCTP state.
-	 */
 	get sctpState(): SctpState | undefined {
 		return this.#data.sctpState;
 	}
 
-	/**
-	 * SRTP parameters.
-	 */
-	get srtpParameters(): SrtpParameters | undefined {
-		return this.#data.srtpParameters;
+	get sctpNegotiatedCapabilities(): SctpNegotiatedCapabilities | undefined {
+		return utils.clone(this.#data.sctpNegotiatedCapabilities);
 	}
 
-	/**
-	 * Close the PipeTransport.
-	 *
-	 * @override
-	 */
-	close(): void {
+	get srtpParameters(): SrtpParameters | undefined {
+		return utils.clone(this.#data.srtpParameters);
+	}
+
+	override close(): void {
 		if (this.closed) {
 			return;
 		}
@@ -248,13 +138,7 @@ export class PipeTransport<
 		super.close();
 	}
 
-	/**
-	 * Router was closed.
-	 *
-	 * @private
-	 * @override
-	 */
-	routerClosed(): void {
+	override routerClosed(): void {
 		if (this.closed) {
 			return;
 		}
@@ -266,11 +150,24 @@ export class PipeTransport<
 		super.routerClosed();
 	}
 
-	/**
-	 * Get PipeTransport stats.
-	 *
-	 * @override
-	 */
+	async dump(): Promise<PipeTransportDump> {
+		logger.debug('dump()');
+
+		const response = await this.channel.request(
+			FbsRequest.Method.TRANSPORT_DUMP,
+			undefined,
+			undefined,
+			this.internal.transportId
+		);
+
+		/* Decode Response. */
+		const data = new FbsPipeTransport.DumpResponse();
+
+		response.body(data);
+
+		return parsePipeTransportDumpResponse(data);
+	}
+
 	async getStats(): Promise<PipeTransportStat[]> {
 		logger.debug('getStats()');
 
@@ -289,11 +186,6 @@ export class PipeTransport<
 		return [parseGetStatsResponse(data)];
 	}
 
-	/**
-	 * Provide the PipeTransport remote parameters.
-	 *
-	 * @override
-	 */
 	async connect({
 		ip,
 		port,
@@ -331,12 +223,7 @@ export class PipeTransport<
 		}
 	}
 
-	/**
-	 * Create a pipe Consumer.
-	 *
-	 * @override
-	 */
-	async consume<ConsumerAppData extends AppData = AppData>({
+	override async consume<ConsumerAppData extends AppData = AppData>({
 		producerId,
 		appData,
 	}: PipeConsumerOptions<ConsumerAppData>): Promise<Consumer<ConsumerAppData>> {
@@ -351,7 +238,7 @@ export class PipeTransport<
 		const producer = this.getProducerById(producerId);
 
 		if (!producer) {
-			throw Error(`Producer with id "${producerId}" not found`);
+			throw new NotFoundError(`Producer with id "${producerId}" not found`);
 		}
 
 		// This may throw.
@@ -390,7 +277,7 @@ export class PipeTransport<
 			type: 'pipe' as ConsumerType,
 		};
 
-		const consumer: Consumer<ConsumerAppData> = new Consumer({
+		const consumer: Consumer<ConsumerAppData> = new ConsumerImpl({
 			internal: {
 				...this.internal,
 				consumerId,
@@ -434,6 +321,28 @@ export class PipeTransport<
 						break;
 					}
 
+					case Event.TRANSPORT_SCTP_NEGOTIATED_CAPABILITIES: {
+						const notification =
+							new FbsTransport.SctpNegotiatedCapabilitiesNotification();
+
+						data!.body(notification);
+
+						const sctpNegotiatedCapabilities: SctpNegotiatedCapabilities = {
+							negotiatedMaxOutboundStreams: notification
+								.negotiatedCapabilities()!
+								.negotiatedMaxOutboundStreams(),
+							negotiatedMaxInboundStreams: notification
+								.negotiatedCapabilities()!
+								.negotiatedMaxInboundStreams(),
+						};
+
+						this.#data.sctpNegotiatedCapabilities = sctpNegotiatedCapabilities;
+
+						super.handleSctpNegotiatedCapabilities(sctpNegotiatedCapabilities);
+
+						break;
+					}
+
 					case Event.TRANSPORT_TRACE: {
 						const notification = new FbsTransport.TraceNotification();
 
@@ -455,6 +364,15 @@ export class PipeTransport<
 				}
 			}
 		);
+	}
+
+	private handleListenerError(): void {
+		this.on('listenererror', (eventName, error) => {
+			logger.error(
+				`event listener threw an error [eventName:${eventName}]:`,
+				error
+			);
+		});
 	}
 }
 

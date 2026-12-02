@@ -1,10 +1,10 @@
 import * as os from 'node:os';
-import { Duplex } from 'node:stream';
+import type { Duplex } from 'node:stream';
 import { info, warn } from 'node:console';
 import * as flatbuffers from 'flatbuffers';
 import { Logger } from './Logger';
 import { EnhancedEventEmitter } from './enhancedEvents';
-import { InvalidStateError } from './errors';
+import { WorkerClosedError, NotFoundError } from './errors';
 import { Body as RequestBody, Method, Request } from './fbs/request';
 import { Response } from './fbs/response';
 import { Message, Body as MessageBody } from './fbs/message';
@@ -22,14 +22,13 @@ const logger = new Logger('Channel');
 type Sent = {
 	id: number;
 	method: string;
-	resolve: (data?: any) => void;
+	resolve: (data: Response | PromiseLike<Response>) => void;
 	reject: (error: Error) => void;
 	close: () => void;
 };
 
-// Binary length for a 4194304 bytes payload.
-const MESSAGE_MAX_LEN = 4194308;
-const PAYLOAD_MAX_LEN = 4194304;
+const MESSAGE_MAX_LEN = 8388608;
+const PAYLOAD_MAX_LEN = MESSAGE_MAX_LEN - 4;
 
 export class Channel extends EnhancedEventEmitter {
 	// Closed flag.
@@ -48,29 +47,26 @@ export class Channel extends EnhancedEventEmitter {
 	readonly #sents: Map<number, Sent> = new Map();
 
 	// Buffer for reading messages from the worker.
-	#recvBuffer = Buffer.alloc(0);
+	#recvBuffer: Buffer = Buffer.alloc(0);
 
 	// flatbuffers builder.
 	#bufferBuilder: flatbuffers.Builder = new flatbuffers.Builder(1024);
 
-	/**
-	 * @private
-	 */
 	constructor({
 		producerSocket,
 		consumerSocket,
 		pid,
 	}: {
-		producerSocket: any;
-		consumerSocket: any;
+		producerSocket: Duplex;
+		consumerSocket: Duplex;
 		pid: number;
 	}) {
 		super();
 
 		logger.debug('constructor()');
 
-		this.#producerSocket = producerSocket as Duplex;
-		this.#consumerSocket = consumerSocket as Duplex;
+		this.#producerSocket = producerSocket;
+		this.#consumerSocket = consumerSocket;
 
 		// Read Channel responses/notifications from the worker.
 		this.#consumerSocket.on('data', (buffer: Buffer) => {
@@ -176,33 +172,39 @@ export class Channel extends EnhancedEventEmitter {
 			}
 		});
 
-		this.#consumerSocket.on('end', () =>
-			logger.debug('Consumer Channel ended by the worker process')
-		);
+		this.#consumerSocket.on('end', () => {
+			logger.debug('Consumer Channel ended by the worker process');
+		});
 
-		this.#consumerSocket.on('error', error =>
-			logger.error(`Consumer Channel error: ${error}`)
-		);
+		this.#consumerSocket.on('error', error => {
+			logger.error(`Consumer Channel error: ${error}`);
+		});
 
-		this.#producerSocket.on('end', () =>
-			logger.debug('Producer Channel ended by the worker process')
-		);
+		this.#producerSocket.on('end', () => {
+			logger.debug('Producer Channel ended by the worker process');
+		});
 
-		this.#producerSocket.on('error', error =>
-			logger.error(`Producer Channel error: ${error}`)
-		);
+		this.#producerSocket.on('error', error => {
+			logger.error(`Producer Channel error: ${error}`);
+		});
 	}
 
 	/**
 	 * flatbuffer builder.
+	 *
+	 * NOTE: It must be retrieved once per message, right before building
+	 * its body. Retrieving it again while building the same message silently
+	 * wipes what was built so far.
+	 * It's reset here so a new message always starts with a clean builder,
+	 * which also recovers it if a previous build threw in the middle of the
+	 * serialization (which would otherwise break every future message).
 	 */
 	get bufferBuilder(): flatbuffers.Builder {
+		this.#bufferBuilder.clear();
+
 		return this.#bufferBuilder;
 	}
 
-	/**
-	 * @private
-	 */
 	close(): void {
 		if (this.#closed) {
 			return;
@@ -236,9 +238,6 @@ export class Channel extends EnhancedEventEmitter {
 		} catch (error) {}
 	}
 
-	/**
-	 * @private
-	 */
 	notify(
 		event: Event,
 		bodyType?: NotificationBody,
@@ -248,12 +247,18 @@ export class Channel extends EnhancedEventEmitter {
 		logger.debug(`notify() [event:${Event[event]}]`);
 
 		if (this.#closed) {
-			throw new InvalidStateError(
+			throw new WorkerClosedError(
 				`Channel closed, cannot send notification [event:${Event[event]}]`
 			);
 		}
 
-		const handlerIdOffset = this.#bufferBuilder.createString(handlerId);
+		// If there is no body then the buffer builder holds nothing we need, so
+		// reset it in case a previous message left content in it.
+		if (!bodyType || !bodyOffset) {
+			this.#bufferBuilder.clear();
+		}
+
+		const handlerIdOffset = this.#bufferBuilder.createString(handlerId ?? '');
 
 		let notificationOffset: number;
 
@@ -288,18 +293,17 @@ export class Channel extends EnhancedEventEmitter {
 		// do not point to the builder buffer overriding others info.
 		const buffer = new Uint8Array(this.#bufferBuilder.asUint8Array());
 
-		// Clear the buffer builder so it's reused for the next request.
-		this.#bufferBuilder.clear();
-
 		if (buffer.byteLength > MESSAGE_MAX_LEN) {
-			throw new Error(`notification too big [event:${Event[event]}]`);
+			logger.error(`notify() | notification too big [event:${Event[event]}]`);
+
+			return;
 		}
 
 		try {
 			// This may throw if closed or remote side ended.
 			this.#producerSocket.write(buffer, 'binary');
 		} catch (error) {
-			logger.warn(`notify() | sending notification failed: ${error}`);
+			logger.error(`notify() | sending notification failed: ${error}`);
 
 			return;
 		}
@@ -314,7 +318,7 @@ export class Channel extends EnhancedEventEmitter {
 		logger.debug(`request() [method:${Method[method]}]`);
 
 		if (this.#closed) {
-			throw new InvalidStateError(
+			throw new WorkerClosedError(
 				`Channel closed, cannot send request [method:${Method[method]}]`
 			);
 		}
@@ -326,6 +330,12 @@ export class Channel extends EnhancedEventEmitter {
 		}
 
 		const id = this.#nextId;
+
+		// If there is no body then the buffer builder holds nothing we need, so
+		// reset it in case a previous message left content in it.
+		if (!bodyType || !bodyOffset) {
+			this.#bufferBuilder.clear();
+		}
 
 		const handlerIdOffset = this.#bufferBuilder.createString(handlerId ?? '');
 
@@ -364,9 +374,6 @@ export class Channel extends EnhancedEventEmitter {
 		// do not point to the builder buffer overriding others info.
 		const buffer = new Uint8Array(this.#bufferBuilder.asUint8Array());
 
-		// Clear the buffer builder so it's reused for the next request.
-		this.#bufferBuilder.clear();
-
 		if (buffer.byteLength > MESSAGE_MAX_LEN) {
 			throw new Error(`request too big [method:${Method[method]}]`);
 		}
@@ -394,7 +401,7 @@ export class Channel extends EnhancedEventEmitter {
 				},
 				close: () => {
 					pReject(
-						new InvalidStateError(
+						new WorkerClosedError(
 							`Channel closed, pending request aborted [method:${Method[method]}, id:${id}]`
 						)
 					);
@@ -431,6 +438,12 @@ export class Channel extends EnhancedEventEmitter {
 			switch (response.error()!) {
 				case 'TypeError': {
 					sent.reject(new TypeError(response.reason()!));
+
+					break;
+				}
+
+				case 'NotFoundError': {
+					sent.reject(new NotFoundError(response.reason()!));
 
 					break;
 				}

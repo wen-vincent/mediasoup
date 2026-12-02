@@ -1,7 +1,7 @@
 use crate::consumer::{Consumer, ConsumerId, ConsumerOptions, ConsumerType};
 use crate::data_consumer::{DataConsumer, DataConsumerId, DataConsumerOptions, DataConsumerType};
 use crate::data_producer::{DataProducer, DataProducerId, DataProducerOptions, DataProducerType};
-use crate::data_structures::{AppData, BweTraceInfo, RtpPacketTraceInfo, TraceEventDirection};
+use crate::fbs::{FromFbs, ToFbs, TryFromFbs};
 use crate::messages::{
     TransportConsumeDataRequest, TransportConsumeRequest, TransportDumpRequest,
     TransportEnableTraceEventRequest, TransportGetStatsRequest, TransportProduceDataRequest,
@@ -13,16 +13,18 @@ pub use crate::ortc::{
 };
 use crate::producer::{Producer, ProducerId, ProducerOptions};
 use crate::router::Router;
-use crate::rtp_parameters::{MediaKind, RtpEncodingParameters};
-use crate::sctp_parameters::SctpStreamParameters;
 use crate::worker::{Channel, RequestError};
 use crate::{ortc, uuid_based_wrapper_type};
 use async_executor::Executor;
 use async_trait::async_trait;
 use event_listener_primitives::HandlerId;
-use log::{error, warn};
+use log::warn;
 use mediasoup_sys::fbs::{response, transport};
-use nohash_hasher::IntMap;
+use mediasoup_types::data_structures::{
+    AppData, BweTraceInfo, RtpPacketTraceInfo, TraceEventDirection,
+};
+use mediasoup_types::rtp_parameters::{MediaKind, RtpEncodingParameters};
+use mediasoup_types::sctp_parameters::SctpStreamParameters;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::error::Error;
@@ -64,20 +66,28 @@ pub enum TransportTraceEventData {
     },
 }
 
-impl TransportTraceEventData {
-    pub(crate) fn from_fbs(data: transport::TraceNotification) -> Self {
+impl FromFbs for TransportTraceEventData {
+    type FbsType = transport::TraceNotification;
+    fn from_fbs(data: &Self::FbsType) -> Self {
         match data.type_ {
-            transport::TraceEventType::Probation => unimplemented!(),
-            transport::TraceEventType::Bwe => TransportTraceEventData::Bwe {
+            transport::TraceEventType::Probation => TransportTraceEventData::Probation {
                 timestamp: data.timestamp,
-                direction: TraceEventDirection::from_fbs(data.direction),
+                direction: TraceEventDirection::from_fbs(&data.direction),
                 info: {
-                    let Some(transport::TraceInfo::BweTraceInfo(info)) = data.info else {
+                    let Some(transport::TraceInfo::ProbationTraceInfo(info)) = &data.info else {
                         panic!("Wrong message from worker: {data:?}");
                     };
 
-                    BweTraceInfo::from_fbs(*info)
+                    RtpPacketTraceInfo::from_fbs(info.rtp_packet.as_ref())
                 },
+            },
+            transport::TraceEventType::Bwe => match &data.info {
+                Some(transport::TraceInfo::BweTraceInfo(info)) => TransportTraceEventData::Bwe {
+                    timestamp: data.timestamp,
+                    direction: TraceEventDirection::from_fbs(&data.direction),
+                    info: BweTraceInfo::from_fbs(info.as_ref()),
+                },
+                _ => panic!("Wrong message from worker: {data:?}"),
             },
         }
     }
@@ -93,15 +103,21 @@ pub enum TransportTraceEventType {
     Bwe,
 }
 
-impl TransportTraceEventType {
-    pub(crate) fn to_fbs(self) -> transport::TraceEventType {
+impl ToFbs for TransportTraceEventType {
+    type FbsType = transport::TraceEventType;
+
+    fn to_fbs(&self) -> Self::FbsType {
         match self {
             TransportTraceEventType::Probation => transport::TraceEventType::Probation,
             TransportTraceEventType::Bwe => transport::TraceEventType::Bwe,
         }
     }
+}
 
-    pub(crate) fn from_fbs(event_type: &transport::TraceEventType) -> Self {
+impl FromFbs for TransportTraceEventType {
+    type FbsType = transport::TraceEventType;
+
+    fn from_fbs(event_type: &transport::TraceEventType) -> Self {
         match event_type {
             transport::TraceEventType::Probation => TransportTraceEventType::Probation,
             transport::TraceEventType::Bwe => TransportTraceEventType::Bwe,
@@ -121,10 +137,11 @@ pub struct RtpListener {
     pub ssrc_table: Vec<(u32, ProducerId)>,
 }
 
-impl RtpListener {
-    pub(crate) fn from_fbs(
-        rtp_listener: &transport::RtpListener,
-    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+impl<'a> TryFromFbs<'a> for RtpListener {
+    type FbsType = transport::RtpListener;
+    type Error = Box<dyn Error + Send + Sync>;
+
+    fn try_from_fbs(rtp_listener: Self::FbsType) -> Result<Self, Self::Error> {
         Ok(Self {
             mid_table: rtp_listener
                 .mid_table
@@ -156,8 +173,10 @@ pub struct RecvRtpHeaderExtensions {
     transport_wide_cc01: Option<u8>,
 }
 
-impl RecvRtpHeaderExtensions {
-    pub(crate) fn from_fbs(extensions: &transport::RecvRtpHeaderExtensions) -> Self {
+impl FromFbs for RecvRtpHeaderExtensions {
+    type FbsType = transport::RecvRtpHeaderExtensions;
+
+    fn from_fbs(extensions: &Self::FbsType) -> Self {
         Self {
             mid: extensions.mid,
             rid: extensions.rid,
@@ -176,10 +195,11 @@ pub struct SctpListener {
     stream_id_table: Vec<(u16, DataProducerId)>,
 }
 
-impl SctpListener {
-    pub(crate) fn from_fbs(
-        listener: &transport::SctpListener,
-    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+impl<'a> TryFromFbs<'a> for SctpListener {
+    type FbsType = transport::SctpListener;
+    type Error = Box<dyn Error + Send + Sync>;
+
+    fn try_from_fbs(listener: Self::FbsType) -> Result<Self, Self::Error> {
         Ok(Self {
             stream_id_table: listener
                 .stream_id_table
@@ -421,17 +441,44 @@ pub(super) trait TransportImpl: TransportGeneric {
 
     fn next_mid_for_consumers(&self) -> &AtomicUsize;
 
-    fn used_sctp_stream_ids(&self) -> &Mutex<IntMap<u16, bool>>;
-
     fn cname_for_producers(&self) -> &Mutex<Option<String>>;
 
+    /// Returns the negotiated max outbound SCTP streams (only known once the SCTP
+    /// association is connected).
+    /// Used by allocate_sctp_stream_id() to guard against exceeding negotiated limit.
+    fn sctp_negotiated_max_outbound_streams(&self) -> Option<u16>;
+
+    fn used_sctp_stream_ids(&self) -> &Mutex<Vec<bool>>;
+
+    fn next_sctp_stream_id(&self) -> &Mutex<u16>;
+
     fn allocate_sctp_stream_id(&self) -> Option<u16> {
-        let mut used_sctp_stream_ids = self.used_sctp_stream_ids().lock();
-        // This is simple, but not the fastest implementation, maybe worth improving
-        for (index, used) in used_sctp_stream_ids.iter_mut() {
-            if !*used {
-                *used = true;
-                return Some(*index);
+        let mut used = self.used_sctp_stream_ids().lock();
+        let mut next_guard = self.next_sctp_stream_id().lock();
+
+        if let Some(max) = self.sctp_negotiated_max_outbound_streams() {
+            if *next_guard >= max {
+                warn!(
+                    "SCTP next stream id exceeds negotiated max outbound streams, resetting to 0"
+                );
+                *next_guard = 0;
+            }
+        }
+
+        let len = used.len();
+        let start = *next_guard as usize;
+
+        for i in 0..len {
+            let candidate = (start + i) % len;
+            if let Some(is_used) = used.get_mut(candidate) {
+                if !*is_used {
+                    *is_used = true;
+
+                    let candidate = candidate as u16;
+                    *next_guard = candidate.wrapping_add(1);
+
+                    return Some(candidate);
+                }
             }
         }
 
@@ -440,7 +487,7 @@ pub(super) trait TransportImpl: TransportGeneric {
 
     fn deallocate_sctp_stream_id(&self, sctp_stream_id: u16) {
         let used_sctp_stream_ids = self.used_sctp_stream_ids();
-        if let Some(used) = used_sctp_stream_ids.lock().get_mut(&sctp_stream_id) {
+        if let Some(used) = used_sctp_stream_ids.lock().get_mut(sctp_stream_id as usize) {
             *used = false;
         }
     }
@@ -457,13 +504,13 @@ pub(super) trait TransportImpl: TransportGeneric {
             .await
     }
 
-    async fn set_max_incoming_bitrate_impl(&self, bitrate: u32) -> Result<(), RequestError> {
+    async fn set_max_incoming_bitrate_impl(&self, bitrate: u64) -> Result<(), RequestError> {
         self.channel()
             .request(self.id(), TransportSetMaxIncomingBitrateRequest { bitrate })
             .await
     }
 
-    async fn set_max_outgoing_bitrate_impl(&self, bitrate: u32) -> Result<(), RequestError> {
+    async fn set_max_outgoing_bitrate_impl(&self, bitrate: u64) -> Result<(), RequestError> {
         self.channel()
             .request(self.id(), TransportSetMaxOutgoingBitrateRequest { bitrate })
             .await
@@ -478,7 +525,7 @@ pub(super) trait TransportImpl: TransportGeneric {
             .await
     }
 
-    async fn set_min_outgoing_bitrate_impl(&self, bitrate: u32) -> Result<(), RequestError> {
+    async fn set_min_outgoing_bitrate_impl(&self, bitrate: u64) -> Result<(), RequestError> {
         self.channel()
             .request(self.id(), TransportSetMinOutgoingBitrateRequest { bitrate })
             .await
@@ -488,6 +535,7 @@ pub(super) trait TransportImpl: TransportGeneric {
         &self,
         producer_options: ProducerOptions,
         transport_type: TransportType,
+        enable_bwe: bool,
     ) -> Result<Producer, ProduceError> {
         if let Some(id) = &producer_options.id {
             if self.router().has_producer(id) {
@@ -501,6 +549,7 @@ pub(super) trait TransportImpl: TransportGeneric {
             mut rtp_parameters,
             paused,
             key_frame_request_delay,
+            enable_mediasoup_packet_id_header_extension,
             app_data,
         } = producer_options;
 
@@ -511,6 +560,12 @@ pub(super) trait TransportImpl: TransportGeneric {
             rtp_parameters
                 .encodings
                 .push(RtpEncodingParameters::default());
+        }
+
+        // A transport that doesn't run bandwidth estimation must not negotiate it, so whatever was
+        // given for it is dropped rather than honoured.
+        if !enable_bwe {
+            ortc::disable_bwe_in_rtp_parameters(&mut rtp_parameters);
         }
 
         // Don't do this in PipeTransports since there we must keep CNAME value in each Producer.
@@ -532,17 +587,23 @@ pub(super) trait TransportImpl: TransportGeneric {
                 rtp_parameters.rtcp.cname = Some(cname);
             }
         }
+        // In a PipeTransport, give a random CNAME to a Producer that comes without one. Its own
+        // one, since a CNAME shared with the other Producers without CNAME would tell the worker
+        // that they all come from a same sender and share its clock.
+        else if rtp_parameters.rtcp.cname.is_none() {
+            rtp_parameters.rtcp.cname = Some(Uuid::new_v4().to_string());
+        }
 
         let router_rtp_capabilities = self.router().rtp_capabilities();
 
         let rtp_mapping =
-            ortc::get_producer_rtp_parameters_mapping(&rtp_parameters, router_rtp_capabilities)
+            ortc::get_producer_rtp_parameters_mapping(&rtp_parameters, &router_rtp_capabilities)
                 .map_err(ProduceError::FailedRtpParametersMapping)?;
 
         let consumable_rtp_parameters = ortc::get_consumable_rtp_parameters(
             kind,
             &rtp_parameters,
-            router_rtp_capabilities,
+            &router_rtp_capabilities,
             &rtp_mapping,
         );
 
@@ -560,6 +621,7 @@ pub(super) trait TransportImpl: TransportGeneric {
                     rtp_parameters: rtp_parameters.clone(),
                     rtp_mapping,
                     key_frame_request_delay,
+                    enable_mediasoup_packet_id_header_extension,
                     paused,
                 },
             )
@@ -588,6 +650,7 @@ pub(super) trait TransportImpl: TransportGeneric {
         consumer_options: ConsumerOptions,
         transport_type: TransportType,
         rtx: bool,
+        enable_bwe: bool,
     ) -> Result<Consumer, ConsumeError> {
         let ConsumerOptions {
             producer_id,
@@ -620,6 +683,7 @@ pub(super) trait TransportImpl: TransportGeneric {
                 &rtp_capabilities,
                 pipe,
                 enable_rtx,
+                enable_bwe,
             )
             .map_err(ConsumeError::BadConsumerRtpParameters)?;
 
@@ -789,8 +853,8 @@ pub(super) trait TransportImpl: TransportGeneric {
                     SctpStreamParameters {
                         stream_id,
                         ordered: true,
-                        max_packet_life_time,
-                        max_retransmits,
+                        max_packet_life_time: None,
+                        max_retransmits: None,
                     },
                     |mut sctp_parameters| {
                         sctp_parameters.stream_id = stream_id;
@@ -800,12 +864,18 @@ pub(super) trait TransportImpl: TransportGeneric {
                 );
                 if let Some(ordered) = ordered {
                     sctp_stream_parameters.ordered = ordered;
+
+                    if ordered {
+                        sctp_stream_parameters.max_packet_life_time = None;
+                        sctp_stream_parameters.max_retransmits = None;
+                    }
                 }
-                if let Some(max_packet_life_time) = max_packet_life_time {
-                    sctp_stream_parameters.max_packet_life_time = Some(max_packet_life_time);
-                }
-                if let Some(max_retransmits) = max_retransmits {
-                    sctp_stream_parameters.max_retransmits = Some(max_retransmits);
+                if ordered != Some(true)
+                    && (max_packet_life_time.is_some() || max_retransmits.is_some())
+                {
+                    sctp_stream_parameters.ordered = false;
+                    sctp_stream_parameters.max_packet_life_time = max_packet_life_time;
+                    sctp_stream_parameters.max_retransmits = max_retransmits;
                 }
 
                 Some(sctp_stream_parameters)
